@@ -3,7 +3,7 @@ title: Vòng tối ưu hiệu năng trong autopilot: đo → profile → một t
 kind: module
 prefix: LOOP-OPT
 applies_to: [all]
-updated: 2026-11-05
+updated: 2026-11-21
 ---
 
 # Vòng tối ưu hiệu năng trong autopilot
@@ -98,6 +98,16 @@ File mẫu: mẫu v2 của `perf sample` (`dirty`/`tree_fp` bỏ `.autopilot/` v
 Một file mỗi lần xuất, commit như bằng chứng; agent không sửa. Trường: `source`, `exported_by`, `exported_at`, `window{from,to}`,
 `metrics[]{name, percentile, value_*, budget_*}` (`segment` tuỳ chọn), vd `{"name":"LCP","percentile":75,"value_ms":3100,"budget_ms":2500}`.
 Chỉ số vượt `budget_*` thành task; không có `budget_*` → không phải ngân sách (`LOOP-OPT-001`).
+
+`xt.py perf field-check --file F` trả 0 khi đạt, 1 khi vượt (in chỉ số và ngưỡng), 2 khi bằng chứng sai.
+Dự án khai `field_export` trong `xt.yaml` cho lệnh đọc dashboard và in JSON tổng hợp. Job tuần
+`xt-field.yml` chỉ chạy trên nhánh mặc định. Cất token đọc (secret `XT_FIELD_READ_TOKEN`) trong GitHub Environment `xt-field-read`,
+giới hạn environment ở nhánh mặc định. PR mở bằng secret `XT_STEWARD_TOKEN` để CI chạy; thiếu là job đỏ.
+Bỏ trống lệnh thì bỏ lượt xuất.
+Lệnh có thể in schema của `ops-check` khi dự án có receipt và khai `field_env`, `field_max_p95_ms`,
+`field_max_error_pct`. Khi đó bản ghi lưu cả digest phục vụ, số request/lỗi và thời gian quan sát.
+Workflow mở PR cho report đã lọc; sau merge, `loop next-step --prs FILE --json` đọc bản mới nhất trong
+ref nhánh mặc định đã fetch, đề xuất `optimize` khi có ngân sách đỏ chưa vào PLAN và giai đoạn cho phép.
 
 ## Nguồn
 

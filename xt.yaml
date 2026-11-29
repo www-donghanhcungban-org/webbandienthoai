@@ -74,3 +74,9 @@ smoke_dev: "node scripts/dev-preview.mjs smoke"
 digest_dev: "node scripts/dev-preview.mjs digest"
 rollback_dev: "node scripts/dev-preview.mjs rollback"
 url_dev: "http://127.0.0.1:4317"
+
+# Khoá mới của khung (bản 3.37.0) — bật bằng cách bỏ "# "; vắng khoá = hành vi cũ
+# merge_queue: fifo
+# merge_queue_stall_minutes: 120
+# field_export: ""
+# acceptance_paths: "" # file/thư mục nghiệm thu cách nhau bằng dấu cách, khoá bằng xt.py acceptance lock

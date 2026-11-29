@@ -267,17 +267,23 @@ def _match_any(rel: str, patterns: Tuple[str, ...]) -> bool:
     return False
 
 
+STAGE_LEDGER = "docs/autopilot/STAGE.json"
+DEPLOY_LEDGER = "docs/ops/DEPLOYS.json"
+EVIDENCE_LEDGERS = (STAGE_LEDGER, "docs/autopilot/ACCEPTANCE.json", DEPLOY_LEDGER, "docs/autopilot/DESIGN.json")
+LEDGER_COMPONENTS = tuple(path.split("/") for path in EVIDENCE_LEDGERS)
+
+
 def _glob_is_ledger(rel: str) -> bool:
     """Đích ghi là glob mà shell bung ra được sổ giai đoạn (`docs/autopilot/*`, `STAGE.jso?` — AUD-SEC-248): khớp từng cấp."""
     if not any(c in rel for c in "*?["):
         return False
-    parts, want = rel.split("/"), STAGE_LEDGER.split("/")
-    return len(parts) == len(want) and all(map(fnmatch.fnmatchcase, want, parts))
+    parts = rel.split("/")
+    return any(len(parts) == len(want) and all(map(fnmatch.fnmatchcase, want, parts)) for want in LEDGER_COMPONENTS)
 
 
 def classify_path(rel: str) -> str:
     """'secret' | 'gate' | 'evidence' | 'capability' | 'migration' | ''."""
-    if rel == ".autopilot" or rel.startswith(".autopilot/") or rel == STAGE_LEDGER or _glob_is_ledger(rel):
+    if rel == ".autopilot" or rel.startswith(".autopilot/") or rel in EVIDENCE_LEDGERS or _glob_is_ledger(rel):
         return (
             "evidence"  # bằng chứng + trạng thái vòng/giai đoạn: chỉ `xt.py loop|stage …` ghi (AUD-HAR-024, ADR-0058)
         )
@@ -777,16 +783,12 @@ def _gitfile_target(path: str, root: str) -> bool:
     return posixpath.basename(_norm_path(path)) == ".git" or posixpath.basename(rel_path(path, root)) == ".git"
 
 
-# AUD-SEC-497 (D-390): dòng ký §5 của `GO-NO-GO*.md` là của người (mẫu GO-NO-GO §5: "con người, không phải agent";
-# ADR-0068 §Quyết định 3a: máy không tự nâng `pending_human` thành `approved`) — agent tự ghi thì `release-check` ra
-# `promotion: approved` không người duyệt. Write làm xuất hiện dòng ký mới hay đổi dòng ký → deny; xoá dòng ký, sửa
-# phần khác → cho chạy. Edit/MultiEdit/NotebookEdit, Bash ghi file đó → deny (guard không so chắc nội dung, D-418).
-# Bản sao tối thiểu của `GO_SIGN_ROW_RE`/`_go_sign_rows` ở scripts/xt.py (guard chỉ stdlib, không import xt): dòng bảng
-# `| vai trò | tên | quyết định | YYYY-MM-DD |` (MỘT dòng) có ô tên và ô ngày khác rỗng, trong mục `## 5` tới `## ` kế.
-# AUD-SEC-615: hai họ dòng ký so RIÊNG (chặn khi hợp các hiệu khác rỗng): luật thô cũ và đúng phần `release-check`
-# thấy — `_go_shown`, bản chép `_markdown_shown` của xt (bỏ chú thích HTML, khối rào/thụt, khối HTML ẩn; regex `GO_*`
-# dưới đây chép `HTML_COMMENT_TOKEN_RE`, `SHOWN_*_RE`, `HTML_HIDDEN_RE`; test đồng bộ: tests/test_guard_go_no_go.py).
-# Lỗi khi đọc → deny (không để hook fail-open).
+# AUD-SEC-497 (D-390): dòng ký §5 của `GO-NO-GO*.md` là của người (ADR-0068 §Quyết định 3a) — agent tự ghi thì
+# `release-check` ra `promotion: approved` không người duyệt. Write thêm/đổi dòng ký → deny; xoá dòng ký, sửa phần khác
+# → qua. Edit/MultiEdit/NotebookEdit, Bash ghi file đó → deny (D-418). Bản sao `GO_SIGN_ROW_RE`/`_go_sign_rows` của xt
+# (guard chỉ stdlib). AUD-SEC-615: so RIÊNG luật thô và phần `release-check` thấy (`_go_shown` chép `_markdown_shown`;
+# regex `GO_*` chép `HTML_COMMENT_TOKEN_RE`, `SHOWN_*_RE`, `HTML_HIDDEN_RE` — đồng bộ: tests/test_guard_go_no_go.py).
+# Lỗi khi đọc → deny (không fail-open).
 GO_COMMENT_TOKEN_RE = re.compile(r"<!---?>|<!--|--!?>|`+")
 GO_FENCE_RE = re.compile(r"^((?:[ ]*+(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ ])))*+)[ ]*+(`{3,}|~{3,})(.*)$")
 GO_CLOSE_RE = re.compile(r"(`{3,}|~{3,})\s*\Z")
@@ -1207,8 +1209,8 @@ def edit_decision(path: str, root: str, tool_input: Optional[Dict[str, object]] 
     ):
         return "deny", GIT_HOOK_WHY.format(rel) + "."
     signed = _go_sign_deny(path, rel, root, tool_input) or _prod_decided_deny(path, rel, root, tool_input)
-    if signed:
-        return "deny", signed
+    if signed or _cli_cache_fence(path, rel, root):
+        return "deny", signed or CodedReason(f"Cache của CLI do Python sinh ({rel}). Sửa tệp nguồn.", "HOOK_BYPASS")
     if kind == "capability":
         return "ask", "Sửa cấu hình " + CAPABILITY_WHY.format(rel) + "."
     if kind == "secret" and not build_local_secret(path, root, root):
@@ -1221,7 +1223,7 @@ def edit_decision(path: str, root: str, tool_input: Optional[Dict[str, object]] 
     if kind == "evidence":
         return "ask", (
             f"Ghi tay bằng chứng/trạng thái autopilot ({rel}) = bằng chứng giả (P1, ADR-0026). Dùng `xt.py loop …`/"
-            "`xt.py stage …`/`xt.py pr reviewed`; cần sửa tay thì người làm."
+            "`xt.py stage …`/`xt.py deploy …`/`xt.py pr reviewed`; cần sửa tay thì người làm."
         )
     if kind == "migration" and os.path.exists(os.path.join(root, rel)):
         return "ask", (
@@ -2362,13 +2364,12 @@ def _dyn_text_why(v: _CodeView, live: str, bare: str) -> str:
     return "biến bash tự chạy cùng ngữ cảnh kích hoạt (AUD-SEC-287/291/299/300)" if hit else ""
 
 
-# ADR-0065 (D-322): lớp mở rộng động theo DANH SÁCH TRẮNG. Ba lượt vá AUD-SEC-388 theo cấu trúc lệnh đều lọt dạng mới
-# (#372, review #422: hàm `function`, `((` giả trong nháy, từ lệnh có nháy, `read` định nghĩa trong `eval`, `exec read`).
-# OR với mọi luật cũ (bài học #352/#372); không suy cấu trúc (hàm, vòng `for`, vùng số học…) để miễn:
+# ADR-0065 (D-322): lớp mở rộng động theo DANH SÁCH TRẮNG (vá theo cấu trúc lệnh từng lọt: AUD-SEC-388).
+# OR với mọi luật cũ; không suy cấu trúc (hàm, vòng `for`, vùng số học…) để miễn:
 # (A) từ lệnh — sau gán đầu lệnh, từ khoá, lệnh bọc guard biết — có `$`/backtick, kể cả trong nháy → chặn (AUD-SEC-391);
 # (B) chữ thô nhắc `IFS` (mọi dạng chỉ-chữ-số) hay có gán tên-đích-động (tên đích không nguyên văn, nameref, `${!x}`,
-#     đổi hoa từ dữ liệu, biểu thức số học nhắc tên/mở rộng — bash đánh giá ĐỆ QUY giá trị biến nên `(( a ))` với `a`
-#     đọc từ tệp trong `eval` gán được `IFS`, mã cùng shell guard không đọc) → mọi `$` KHÔNG nằm trực tiếp trong nháy kép
+#     đổi hoa từ dữ liệu, biểu thức số học nhắc tên/mở rộng — bash đánh giá ĐỆ QUY, lý do ở ADR) → mọi `$` KHÔNG nằm
+#     trực tiếp trong nháy kép
 #     (không nháy, nháy đơn — thân eval/trap/sh -c —, trong `${…}`/`$(…)`, `\\$` kể cả trong nháy kép — chữ mà
 #     `mapfile -C`/`${x@P}` đọc lại, review adr-guard) → chặn (AUD-SEC-388); giá trị cờ không nháy của
 #     read/mapfile/printf/wait/unset (bash tách thành thêm cờ/tên đích) và thân heredoc không nháy cũng bật (B). Chỉ miễn
@@ -4462,8 +4463,7 @@ XARGS_FEED_RE = re.compile(
     r"(?:^|[;&|(])\s*(?:(?:[A-Za-z_]\w*=\S*|command|env|nice|timeout|stdbuf|ionice|nohup|setsid|time|-\S+|\d\S*)\s+)*"
     r"(find|git\s+ls-files|ls|echo|grep|rg|ag|git\s+grep)(\s[^|;&]*)\|\s*xargs(?![\w-])"
 )
-# T-3951 A10: nguồn xargs `grep -rl`/`rg -l`/`git grep -l`/`ag -l` — chỉ liệt kê tệp dưới thư mục/tệp nêu ở đối số: qua
-# khi mọi đối số đường là chữ trơn dưới gốc, không phải gốc/cha của nó, không thư mục hàng rào và không chứa `.git`
+# T-3951 A10: grep/rg/ag chỉ liệt kê ở đường chữ dưới gốc, ngoài hàng rào và repo con.
 GREP_SOURCES = frozenset({"grep", "rg", "ag", "git grep"})
 GREP_PAT_OPTS = frozenset({"-e", "-f", "--regexp", "--file"})
 GREP_VALUE_OPTS = frozenset({"-m", "-A", "-B", "-C", "--max-count", "-g", "--glob", "-t", "--type", "-T", "-d", "-D"})
@@ -4488,28 +4488,20 @@ def _grep_paths(words: List[str]) -> List[str]:
 def _grep_source_safe(words: List[str], root: str, here: str) -> bool:
     paths = _grep_paths(words)
     for p in paths:
-        full = os.path.realpath(os.path.join(here, os.path.expanduser(p)))
-        rel = os.path.relpath(full, os.path.realpath(root))
+        target = os.path.join(here, os.path.expanduser(p))
+        rel = os.path.relpath(os.path.realpath(target), os.path.realpath(root))
         bad = re.search(r"[$`~]", p) or _xargs_fence_word(p, root) or rel == "." or rel.split("/", 1)[0] == ".."
-        if bad or os.path.lexists(os.path.join(full, ".git")):
+        if bad or _cli_cache_fence(target, rel, root, parents=True) or os.path.lexists(os.path.join(target, ".git")):
             return False
     return bool(paths)
 
 
 XARGS_WORD_RE = re.compile(r"(?<![\w-])xargs(?![\w-])")
-# T-3940: `ls -a`/`-A` có thể ra tệp hàng rào; T-3942: đoạn dấu chấm chỉ tính thư mục hàng rào (`XARGS_DOT_RE`)
 LS_ALL_RE = re.compile(r"-[a-zA-Z]*[aA][a-zA-Z]*")
 CD_ONLY_RE = re.compile(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w.-])")
 
 
 def _xargs_listed(cmd: str, root: str = "", cwd: Optional[str] = None) -> bool:
-    """Mọi `xargs` của lệnh nhận stdin trực tiếp từ `find`/`git ls-files`/`ls`/`echo` (T-3937) mà nguồn không thể liệt
-    kê tệp hàng rào (T-3942, cổng ký lần 6 — thay luật "không `cd`, không đoạn dấu chấm" của T-3940):
-    - `cd`/`pushd`/`popd`: mọi lệnh có thư mục giải được, trong dự án, ngoài thư mục hàng rào (`_xargs_dirs`);
-    - `echo`/`ls`: toán hạng không chạm thư mục hàng rào hay đoạn dấu chấm có glob, `ls` không `-a`/`-A`; `echo` không
-      có `\\` hay `xpg_echo` (`echo -e '\\x2eclaude'`), viết lại được thành lệnh trơn (`_xargs_fed_all`);
-    - `find`/`git ls-files`: không tệp hàng rào nào (`_xargs_fence_paths`) dưới gốc tìm khớp mọi bộ lọc dương
-      (`-name`/`-iname`/`-path`/pathspec — `_xargs_find_safe`, `_xargs_lsfiles_safe`)."""
     feeds = list(XARGS_FEED_RE.finditer(cmd))
     if len(feeds) != len(XARGS_WORD_RE.findall(cmd)) or "xpg_echo" in cmd:
         return False
@@ -4527,7 +4519,7 @@ def _xargs_listed(cmd: str, root: str = "", cwd: Optional[str] = None) -> bool:
                 return False
         elif m[1] in ("ls", "echo"):
             bad = any(_xargs_fence_word(w, root) or "\\" in w and m[1] == "echo" for w in words)
-            bad = bad or any(_xargs_fence_word(_xargs_from_root(w, root, d), root) for w in words for d in here)
+            bad = bad or any(_xargs_fence_word(w, root, d) for w in words for d in here)
             if bad or m[1] == "ls" and any(LS_ALL_RE.fullmatch(w) for w in words):
                 return False
         elif not all(_xargs_source_safe(m[1], words, root, d) for d in here):
@@ -4535,12 +4527,8 @@ def _xargs_listed(cmd: str, root: str = "", cwd: Optional[str] = None) -> bool:
     return True
 
 
-# T-3942: thư mục hàng rào (đoạn đầu đường tương đối với gốc dự án) và tệp hàng rào mẫu cho nguồn của xargs — tệp mà
-# lệnh xoá/ghi trực tiếp bị chặn (FENCE/EVIDENCE/GIT_HOOK/SECRET). Mẫu bí mật nằm ở mọi thư mục.
-# AUD-SEC-987: `.codex` (hàng rào `hooks.json`, agent) và `.agents` (skill của Codex) như `.claude` (ADR-0082).
-# AUD-SEC-989: thư mục tệp nối guard của host khác (`XARGS_ADAPTER_DIRS`; `.github` chỉ đoạn `.github/hooks`) — chỉ
-# khi tệp nối có thật (`_fence_entry_live`), như luật hàng rào.
 XARGS_FENCE_DIRS = frozenset({".claude", ".autopilot", ".git", ".codex", ".agents"})
+XARGS_FENCE_SCAN_DIRS = ".claude .claude/hooks .autopilot .autopilot/evidence .git .git/hooks .codex .agents".split()
 XARGS_ADAPTER_DIRS = (".cursor", ".github/hooks", ".grok", ".opencode", ".gemini")
 XARGS_DIR_HEADS = frozenset({"find", "ls", "git", "echo", "xargs"})  # lệnh mà thư mục chạy quyết định tệp được liệt kê
 XARGS_FENCE_FILES = (
@@ -4552,14 +4540,13 @@ XARGS_FENCE_FILES = (
     ".codex/hooks.json",
     ".autopilot/state.json",
     ".autopilot/evidence/T-001.json",
-    "docs/autopilot/STAGE.json",
+    *EVIDENCE_LEDGERS,
     ".git/config",
     ".git/config.worktree",
     ".git/packed-refs",
     ".git/hooks/pre-commit",
     ".git/hooks/pre-push",
     ".git/hooks/commit-msg",
-    # T-3945 (R3): `.git/**` là hàng rào (`_git_inner`) — tên mẫu cho `find .` duyệt vào `.git`
     *(".git/HEAD", ".git/index", ".git/ORIG_HEAD", ".git/FETCH_HEAD", ".git/description", ".git/info/exclude"),
     *(".git/objects/pack/pack-0.pack", ".git/objects/pack/pack-0.idx", ".git/objects/pack/pack-0.rev"),
     *(".git/objects/00/00", ".git/objects/info/packs", ".git/refs/heads/main", ".git/refs/tags/v1", ".git/logs/HEAD"),
@@ -4573,14 +4560,12 @@ XARGS_FIND_PRINTS = ("-print", "-print0")  # chỉ ở cuối nhánh: đứng gi
 
 
 def _xargs_dirs(cmd: str, root: str, cwd: Optional[str]) -> Optional[List[str]]:
-    """Mọi thư mục ứng viên của nguồn liệt kê và xargs khi lệnh có `cd`/`pushd`/`popd`; None khi có thư mục không biết,
-    ngoài dự án, hay trong thư mục hàng rào (`cd .autopilot && ls | xargs …`)."""
     placed = _commands_with_cwds(tokenize(cmd), cwd or root)
     dirs = {d for argv, cands in placed if XARGS_DIR_HEADS & {posixpath.basename(t) for t in argv} for d in cands}
     if not root or None in dirs:
         return None
     real = os.path.realpath(root)
-    fence = [*XARGS_FENCE_DIRS, *_xargs_live_dirs(root)]
+    fence = [*XARGS_FENCE_DIRS, *_xargs_live_dirs(root), *_cli_cache_dirs(root)]
     for d in dirs:
         rel = os.path.relpath(os.path.realpath(str(d)), real)
         if rel == ".." or rel.startswith("../") or any(rel == f or rel.startswith(f + "/") for f in fence):
@@ -4589,13 +4574,15 @@ def _xargs_dirs(cmd: str, root: str, cwd: Optional[str]) -> Optional[List[str]]:
 
 
 def _xargs_live_dirs(root: str) -> List[str]:
-    """Thư mục tệp nối guard của host khác có tệp nối thật ở `root` (AUD-SEC-989)."""
     return [d for d in XARGS_ADAPTER_DIRS if root and _fence_entry_live(d, root)]
 
 
-def _xargs_fence_word(word: str, root: str) -> bool:
-    """Toán hạng nguồn của xargs chạm thư mục hàng rào: đoạn dấu chấm cũ (`XARGS_DOT_RE`), hay chuỗi đoạn khớp thư mục
-    tệp nối của host khác — đoạn có glob so bằng fnmatch (`.github/hook?/*`, `.github/h*/x*` — AUD-SEC-989)."""
+def _xargs_fence_word(word: str, root: str, here: Optional[str] = None) -> bool:
+    if here is not None:
+        target = posixpath.join(here, word)
+        if _cli_cache_fence(target, _rel_dir(target, root), root):
+            return True
+        word = _xargs_from_root(word, root, here)
     if XARGS_DOT_RE.search(word):
         return True
     segs = posixpath.normpath(word).split("/")
@@ -4608,27 +4595,13 @@ def _xargs_fence_word(word: str, root: str) -> bool:
 
 
 def _xargs_from_root(word: str, root: str, here: str) -> str:
-    """Toán hạng `word` của `ls`/`echo` chạy ở `here`, viết lại tính từ gốc dự án (AUD-SEC-989: `cd .github && ls -d
-    hooks/*` liệt kê `.github/hooks/xt.json` mà chữ `hooks/*` không có đoạn hàng rào); `here` ngoài gốc → `word`."""
     rel = os.path.relpath(os.path.realpath(here), os.path.realpath(root)) if root else ".."
     return word if rel == ".." or rel.startswith("../") else posixpath.normpath(posixpath.join(rel, word))
 
 
 def _xargs_fence_paths(root: str) -> List[str]:
-    """Tệp hàng rào (đường tương đối với gốc): mẫu cố định cộng tên có thật trong `.claude`, `.claude/hooks`,
-    `.autopilot` (hai cấp), `.git/hooks`, `.codex` và `.agents` (AUD-SEC-987); tệp nối guard của host khác có thật
-    (AUD-SEC-989)."""
     out = [*XARGS_FENCE_FILES, *(f for f in ADAPTER_FENCE_FILES if _adapter_live(f, root))]
-    for sub in (
-        ".claude",
-        ".claude/hooks",
-        ".autopilot",
-        ".autopilot/evidence",
-        ".git",
-        ".git/hooks",
-        ".codex",
-        ".agents",
-    ):
+    for sub in XARGS_FENCE_SCAN_DIRS:
         try:
             out += [f"{sub}/{name}" for name in os.listdir(os.path.join(root, sub))]
         except OSError:
@@ -4637,20 +4610,24 @@ def _xargs_fence_paths(root: str) -> List[str]:
 
 
 def _xargs_source_safe(src: str, words: List[str], root: str, here: str) -> bool:
-    """Nguồn `find`/`git ls-files` chạy ở `here` không liệt kê được tệp hàng rào nào."""
-    real = os.path.realpath(root)
-    base = os.path.relpath(os.path.realpath(here), real)
-    rel = [posixpath.relpath(p, base) for p in _xargs_fence_paths(root)]  # theo `here`
+    base = os.path.relpath(os.path.realpath(here), os.path.realpath(root))
+    caches, uncertain = _cli_cache_candidates(root)
+    rel = [posixpath.relpath(p, base) for p in [*_xargs_fence_paths(root), *caches]]
+    unknown = {posixpath.relpath(p, base) for p in uncertain}
     if src == "find":
-        return _xargs_find_safe(words, rel)
-    return _xargs_lsfiles_safe(words, rel)
+        return _xargs_find_safe(words, rel, uncertain=unknown, here=here)
+    return _xargs_lsfiles_safe(words, rel, unknown)
 
 
-def _xargs_find_safe(words: List[str], fence: List[str]) -> bool:
-    """`find` không in tệp hàng rào: mỗi nhánh `-o` là AND các bộ lọc dương (không sau `!`/`-not`) đứng trước hành động
-    in đầu tiên; ngoặc, `,`, hành động in chữ tuỳ ý/chạy lệnh (`-printf`, `-exec`…) → không chắc."""
-    k = next((i for i, w in enumerate(words) if w[:1] in "-!(" or w == ","), len(words))
-    starts, expr = words[:k] or ["."], words[k:]
+def _xargs_find_safe(
+    words: List[str],
+    fence: List[str],
+    extra_names: Tuple[str, ...] = XARGS_SECRET_NAMES,
+    uncertain: Iterable[str] = (),
+    here: str = "",
+) -> bool:
+    starts, k = _find_parts(words)
+    expr = words[k:]
     if {"(", ")"} & set(expr) and {"-o", "-or", "!", "-not"} & set(expr):
         return False  # ngoặc chỉ bỏ được khi biểu thức thuần AND (`find src \( -name '*.py' \)`)
     expr = [w for w in expr if w not in ("(", ")")]
@@ -4664,14 +4641,24 @@ def _xargs_find_safe(words: List[str], fence: List[str]) -> bool:
             branches.append([])
         elif w in XARGS_FIND_FILTERS and i + 1 < len(expr) and not (i and expr[i - 1] in ("!", "-not")):
             branches[-1].append((w, expr[i + 1]))
+    here = os.path.realpath(here) if here else ""
+    check = _find_traversal_check(words[:k], expr) if fence else None
     for start in starts:
-        s = posixpath.normpath(start)
-        if ".git" in s.split("/"):  # T-3945 (R3): gốc tìm trong `.git` — mọi tệp ở đó là hàng rào
+        target = posixpath.join(here, start) if here else ""
+        s = os.path.relpath(os.path.realpath(target), here) if here else posixpath.normpath(start)
+        if (
+            ".git" in s.split("/")
+            or UNRESOLVED_TARGET_CHARS.intersection(start)
+            or start.startswith("~")
+            or (check is not None and check(target))
+        ):
             return False
-        reach = [p for p in fence if s == "." or p == s or p.startswith(s + "/")]
-        reach += [posixpath.join(s, n) for n in XARGS_SECRET_NAMES]
-        found = ["./" + p if start.startswith("./") or start == "." else p for p in reach]
-        if any(all(_xargs_find_match(op, pat, p) for op, pat in b) for b in branches for p in found):
+        reach = [p for p in fence if p == s or p.startswith(s + "/") or s == "." and p.split("/", 1)[0] != ".."]
+        reach += [posixpath.join(s, n) for n in extra_names]
+        found = [start if p == s else posixpath.join(start, posixpath.relpath(p, s)) for p in reach]
+        if set(reach).intersection(uncertain) or any(
+            all(_xargs_find_match(op, pat, p) for op, pat in b) for b in branches for p in found
+        ):
             return False
     return True
 
@@ -4684,7 +4671,7 @@ def _xargs_find_match(op: str, pat: str, path: str) -> bool:
     return fnmatch.fnmatchcase(name.casefold() if fold else name, pat.casefold() if fold else pat)
 
 
-def _xargs_lsfiles_safe(words: List[str], fence: List[str]) -> bool:
+def _xargs_lsfiles_safe(words: List[str], fence: List[str], uncertain: Iterable[str] = ()) -> bool:
     specs = [w for w in words if w[:1] != "-"]
     if not specs:
         return not any(p[:3] != "../" for p in fence)
@@ -4692,7 +4679,9 @@ def _xargs_lsfiles_safe(words: List[str], fence: List[str]) -> bool:
         if spec[:1] == ":":
             return False  # pathspec magic
         s = posixpath.normpath(spec)
-        if any(fnmatch.fnmatchcase(p, s) or p.startswith(s + "/") or s == "." for p in fence if p[:3] != "../"):
+        direct = any(fnmatch.fnmatchcase(p, s) or p.startswith(s + "/") or s == "." for p in fence if p[:3] != "../")
+        unknown = any(all(map(fnmatch.fnmatchcase, p.split("/"), s.split("/"))) for p in uncertain if p[:3] != "../")
+        if direct or unknown:
             return False
     return True
 
@@ -4737,7 +4726,10 @@ XARGS_FED_RE = re.compile(
 )
 
 
+# AUD-SEC-990 (review 🟢-1): trình giải nén — chữ từ ống là thành viên (`echo .claude | xargs tar -xf a.tar`), quét như
+# `tar -xf a.tar .claude` (luật thành viên giải nén)
 XARGS_FED_CMDS = DD_WRITERS | {"rm", "shred", "unlink", "rmdir"}
+XARGS_FED_CMDS |= frozenset("tar gtar bsdtar unzip 7z 7za 7zr 7zz pax ar jar".split())
 
 
 def _xargs_fed_all(cmd: str) -> List[str]:
@@ -6373,21 +6365,12 @@ IMPLICIT_LOAD_WHY = (
     " lệnh — guard không đọc tệp lúc chạy (AUD-SEC-416, ADR-0067); viết lại: ghi tệp bằng công cụ Write rồi chạy ở lệnh"
     " Bash riêng"
 )
-# Tệp công cụ nạp NGẦM (không nhắc trên dòng lệnh) — danh sách đếm được; nguồn (đọc 2026-11-03): GNU make manual §3.2
-# "What Name to Give Your Makefile"; npm docs `package.json` (scripts) + `npmrc` (per-project config); pytest docs
-# "Configuration" (rootdir/inifile: pytest.ini, pyproject.toml, tox.ini, setup.cfg) + "conftest.py"; Python `site`
-# module (sitecustomize, usercustomize, `.pth`); bash(1) INVOCATION (login: ~/.bash_profile, ~/.bash_login,
-# ~/.profile, ~/.bash_logout; tương tác: ~/.bashrc); zsh(1) STARTUP/SHUTDOWN FILES (`.zshenv` mọi lần chạy); Cargo Book
-# "Build Scripts" (build.rs) + "Configuration" (.cargo/config.toml, .cargo/config); gitattributes(5) (filter/diff
-# driver); pip `install .` (setup.py, pyproject.toml build backend, setup.cfg); tox (tox.ini/tox.toml `commands`),
-# pre-commit (`repo: local` chạy lệnh), just (justfile), rake (Rakefile), Bundler (Gemfile là mã Ruby), Gradle (build
-# script Groovy/Kotlin), Maven (pom.xml — plugin exec). Không thêm tsc (không chắc). AUD-SEC-418 (review #429): `node
-# --run` (Node ≥ 22 chạy `scripts` của package.json); Bun (`bun run`/`test`/`install` — package.json scripts, bunfig.toml
-# `preload`); nox (noxfile.py là mã Python); invoke (tasks.py); Composer (composer.json `scripts` chạy khi install/update);
-# CMake (CMakeLists.txt — `execute_process`); Go `test`/`generate`/`run` (biên dịch và chạy mọi `*.go` của gói,
-# `//go:generate`; go.mod không chạy mã — không thêm, `go build` không chạy mã — không tính); `deno task`
-# (deno.json/deno.jsonc `tasks`); go-task `task` (Taskfile.yml…); `script -c CMD` chạy CMD qua shell (`script -qc 'bash
-# -i'` nạp ~/.bashrc).
+# Tệp công cụ nạp NGẦM (không nhắc trên dòng lệnh) — danh sách đếm được; nguồn (đọc 2026-11-03): GNU make §3.2; npm
+# `package.json`/`npmrc`; pytest "Configuration" + "conftest.py"; Python `site`; bash(1) INVOCATION; zsh(1) STARTUP FILES;
+# Cargo Book "Build Scripts"/"Configuration"; gitattributes(5); pip `install .`; tox, pre-commit (`repo: local`), just,
+# rake, Bundler, Gradle, Maven (plugin exec). Không thêm tsc (không chắc). AUD-SEC-418 (review #429): `node --run` (Node
+# ≥ 22), Bun (scripts, bunfig `preload`), nox, invoke, Composer `scripts`, CMake `execute_process`, Go `test`/`generate`/
+# `run` (go.mod, `go build` không chạy mã — không tính), `deno task`, go-task; `script -c CMD` chạy CMD qua shell.
 IMPLICIT_LOADS: Dict[str, Tuple[str, ...]] = {
     "make": ("GNUmakefile", "makefile", "Makefile"),
     "npm": ("package.json", ".npmrc"),
@@ -6877,30 +6860,33 @@ def _raw_word_dynamic(word: str, whole: str) -> bool:
 def _argv_shell_check(
     cmd: str, tokens: List[str], strict: bool, asks: List[str], res: Dict[str, object], root: str, cwd: Optional[str]
 ) -> None:
-    """Chặn (BUDGET) khi `_argv_shell_why` có lý do — trừ khi câu hỏi nguy hiểm của luật cũ đã làm lệnh bị chặn (giữ mã
-    của luật cũ: HOOK_BYPASS…). Chữ lỏng (guard tự dựng) không qua tập con. Cờ bỏ hook đã đặt trong `res` đi theo lỗi
-    (review #433 R1 — adapter host khác đọc `push_no_verify`). Câu hỏi mã BUDGET (`gh pr close 5 ${a[@]}` — AUD-SEC-598)
-    không tính: nó là ask ở strict, lỗi tập con là deny ở mọi chính sách. Câu hỏi của luật hàng rào mới (AUD-SEC-988/989,
-    `_new_fence_ask`) cũng không tính: thêm luật không được làm deny BUDGET của lệnh cũ thành ask ở strict."""
+    """Giữ mã chặn của luật cũ và cờ bỏ hook (#433). Luật mới không đổi deny BUDGET thành ask ở strict."""
     why = _argv_shell_why(cmd, tokens, root, cwd) if strict else ""
-    if why and not _asks_denied([a for a in asks if reason_code("ask", a) != BUDGET and not _new_fence_ask(a)]):
+    kept = [
+        a
+        for a in asks
+        if reason_code("ask", a) != BUDGET
+        and not _new_fence_ask(a)
+        and FOLLOW_TAGS_MARK not in a
+        and not (isinstance(a, CodedReason) and a.code in MERGE_BLOCK_CODES)
+    ]
+    if why and not _asks_denied(kept):
         err = ScanTooComplex(f"ngoài tập con guard đọc chắc — {why} (ADR-0063)")
         setattr(err, "flags", {k: True for k in ("no_verify", "push_no_verify") if res.get(k)})
         raise err
 
 
 def _new_fence_ask(ask: str) -> bool:
-    """Câu hỏi do luật AUD-SEC-988 (khôi phục từ nguồn khác, dấu `FENCE_NEW_TAG`) hay AUD-SEC-989 (hàng rào ở thư mục của
-    host khác) sinh — nhận theo chữ; nhận thừa chỉ làm lệnh giữ BUDGET (chiều chặt)."""
+    """Nhận câu hỏi của AUD-SEC-988/989/990 và AUD-HAR-573 để giữ mã BUDGET cũ."""
     fence = FENCE_WHY.split("(", 1)[0]
-    return FENCE_NEW_TAG in ask or fence in ask and any(d in ask for d in ADAPTER_FENCE_DIRS)
+    new = FENCE_NEW_TAG in ask or FENCE_EXTRACT_TAG in ask or ask.startswith(CLI_CACHE_WHY.split("(", 1)[0])
+    return new or fence in ask and any(d in ask for d in ADAPTER_FENCE_DIRS)
 
 
 def _asks_denied(asks: List[str]) -> bool:
     """Các câu hỏi đã gom mà chính sách mặc định biến thành chặn (ask nguy hiểm/unsure)."""
-    return (
-        bool(asks) and apply_policy({"decision": "ask", "reason": ASK_PREFIX + "; ".join(asks)})["decision"] == "deny"
-    )
+    reason = _copy_reason_code(ASK_PREFIX + "; ".join(asks), *asks)
+    return bool(asks) and apply_policy(_reason_result("ask", reason))["decision"] == "deny"
 
 
 def _drop_fd_words(argv: List[str]) -> List[str]:
@@ -7960,7 +7946,7 @@ def _split_words(text: str) -> List[str]:
         return text.split()
 
 
-def _skip_env_args(a: List[str], dirs: Optional[List[str]] = None) -> None:
+def _skip_env_args(a: List[str], dirs: Optional[List[str]] = None, merge_env: Optional[Dict[str, str]] = None) -> None:
     """Sau `env`: bỏ tuỳ chọn và gán biến tại chỗ (`-u`/`-C`/`--unset`/`--chdir` kèm một giá trị); `-S '<lệnh>'` tách
     chuỗi thành lệnh thật (`env -S "git push --force"`, AUD-SEC-024). Thư mục của `-C DIR`/`-CDIR`/`--chdir[=]DIR` ghi
     vào `dirs` (lệnh sau `env` chạy ở đó — review #186 lần 2)."""
@@ -7969,6 +7955,8 @@ def _skip_env_args(a: List[str], dirs: Optional[List[str]] = None) -> None:
         key, val = _env_opt(opt)
         if key and val is None:
             val = a.pop(0) if a else ""
+        if merge_env is not None:
+            _env_merge_selectors(merge_env, opt, key, val)
         if key == "S" and val:
             a[:0] = _split_words(val)
         if key == "C" and val and dirs is not None:
@@ -8014,6 +8002,33 @@ def _env_opt(opt: str) -> Tuple[str, Optional[str]]:
     return (m[1], m[2] or None) if m else ("", None)
 
 
+def _assign_merge_selector(merge_env: Optional[Dict[str, str]], word: str) -> None:
+    if merge_env is not None:
+        name, value = _assign_split(word)
+        if name in merge_env:
+            merge_env[name] = value
+
+
+def _env_merge_selectors(merge_env: Dict[str, str], opt: str, key: str, val: Optional[str]) -> None:
+    """Ghi lại gỡ/đặt biến chọn đích chỉ trong tiến trình `env`, theo thứ tự các trình bọc."""
+    short = opt[1:].split(key, 1)[0] if key else opt[1:]
+    if (
+        opt == "-"
+        or _env_long_name(opt) == "--ignore-environment"
+        or opt.startswith("-")
+        and not opt.startswith("--")
+        and "i" in short
+        or key == "u"
+        and val
+        and GH_DYN_RAW_RE.search(val)
+    ):
+        merge_env.update(dict.fromkeys(merge_env, ""))
+    if key == "u" and val is not None and val in merge_env:
+        merge_env[val] = ""
+    if ENV_ASSIGN_RE.fullmatch(opt):
+        _assign_merge_selector(merge_env, opt)
+
+
 def _env_file_why(c: List[str]) -> str:
     """`env -f F`/`--file=F` ở bất kỳ `env` nào của argv (cả sau trình bọc khác): biến nạp từ tệp guard không đọc."""
     for i, t in enumerate(c):
@@ -8027,10 +8042,12 @@ def _env_file_why(c: List[str]) -> str:
     return ""
 
 
-def _skip_wrapper_args(name: str, a: List[str]) -> None:
+def _skip_wrapper_args(name: str, a: List[str], merge_env: Optional[Dict[str, str]] = None) -> None:
     """Sau wrapper: bỏ tuỳ chọn (kèm giá trị nếu có) và đối số thời lượng của `timeout`."""
     while a and a[0].startswith("-") and a[0] != "-":
         opt = a.pop(0)
+        if name == "exec" and merge_env is not None and "c" in opt:  # bash exec -c xoá môi trường của tiến trình con
+            merge_env.update(dict.fromkeys(merge_env, ""))
         if name == "ssh-agent" and opt == "--":
             break
         if _wrapper_opt_takes_next(name, opt) and a:
@@ -8052,7 +8069,13 @@ def _skip_env_args_keep_assigns(a: List[str]) -> None:
 SHELL_KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "while", "until", "do"}
 
 
-def _strip_prefixes(argv: List[str], dirs: Optional[List[str]] = None) -> List[str]:
+def _strip_prefixes(
+    argv: List[str],
+    dirs: Optional[List[str]] = None,
+    merge_env: Optional[Dict[str, str]] = None,
+    *,
+    shell_assigns: bool = True,
+) -> List[str]:
     """Bỏ từ khoá shell, gán biến đầu lệnh, chuyển hướng đặt đầu lệnh (`2>/dev/null cd x`, `>/dev/null rm …` — review
     #186) và wrapper (`command`, `env -i`, `nohup`…) cho tới khi gặp lệnh thật. Đích của chuyển hướng vẫn được
     `write_targets` đọc từ argv gốc. `dirs`: nhận thư mục của `env -C` (theo thứ tự)."""
@@ -8068,13 +8091,14 @@ def _strip_prefixes(argv: List[str], dirs: Optional[List[str]] = None) -> List[s
         elif head in SHELL_KEYWORDS:
             a.pop(0)
         elif ENV_ASSIGN_RE.fullmatch(head):
+            _assign_merge_selector(merge_env if shell_assigns else None, head)
             a.pop(0)
         elif posixpath.basename(head) == "env":
             a.pop(0)
-            _skip_env_args(a, dirs)
+            _skip_env_args(a, dirs, merge_env)
         elif posixpath.basename(head) in WRAPPERS:
             a.pop(0)
-            _skip_wrapper_args(posixpath.basename(head), a)
+            _skip_wrapper_args(posixpath.basename(head), a, merge_env)
         elif REMOTE_SCAN.get() and posixpath.basename(head) in ("sudo", "doas"):
             a.pop(0)  # T-3955 B3: luật sudo là chính sách máy dev; ở máy xa quét lệnh sau nó
             _skip_sudo_args(a)
@@ -9004,13 +9028,25 @@ GIT_CONFIG_READ = {
 
 
 def _git_config(args: List[str]) -> Tuple[str, str]:
-    """config: đặt `push.default`/`remote.<r>.push|mirror` = push nhánh chính ngầm cho mọi `git push` sau (AUD-SEC-047)."""
+    """config: đặt `push.default`/`remote.<r>.push|mirror` = push nhánh chính ngầm cho mọi `git push` sau (AUD-SEC-047),
+    `push.followTags` (AUD-SEC-996a)."""
     if set(args) & GIT_CONFIG_READ:
         return "", ""
     pos = [a for a in _positionals(args) if a not in ("set", "--add")]
     if pos[:1] and PUSH_SPREAD_RE.fullmatch("=".join(pos[:2]) if len(pos) > 1 else pos[0] + "=true"):
         return "ask", f"đặt cấu hình push — {PUSH_ALL_WHY}"
+    written = _git_config_write(["git", "config", *args])
+    if written[1:] and _follow_tags_on(written[0], written[1]):
+        return "ask", f"đặt cấu hình push — {FOLLOW_TAGS_WHY}"
     return "", ""
+
+
+FOLLOW_TAGS_MARK = "tag chú thích kèm nhánh (AUD-SEC-996a)"  # dấu: không che BUDGET (`_argv_shell_check`)
+FOLLOW_TAGS_WHY = f"{PUSH_ALL_WHY} — `--follow-tags`/`push.followTags` đẩy {FOLLOW_TAGS_MARK}"
+
+
+def _follow_tags_on(key: str, value: str) -> bool:  # giá trị lạ/rỗng (`-c k` không `=`) tính là bật
+    return key.strip().lower() == "push.followtags" and value.strip().lower() not in ("false", "no", "off", "0")
 
 
 def _git_remote(args: List[str]) -> Tuple[str, str]:
@@ -9020,9 +9056,88 @@ def _git_remote(args: List[str]) -> Tuple[str, str]:
     return "", ""
 
 
+# F-144 (D-424): tag `vX.Y.Z` kể cả hậu tố SemVer. `v1`/`v1.2` dùng cho release thử.
+RELEASE_VERSION_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]*)?\Z")
+RELEASE_TAG_WHY = "tag phiên bản chỉ do workflow phát hành tạo sau khi duyệt promotion"
+GLOB_UNIT_RE = re.compile(r"\[[!^]?\]?(?:\[:[a-z]+:\]|[^\]])*\]|[*?\[]")  # lớp: `[]0]`, `[!x]`, `[[:digit:]]`
+GLOB_LOOSE_RE = re.compile(r"[*?\[]")
+GLOB_OLD_RE = re.compile(r"\[[^\]]*\]|[*?\[]")  # cách đọc của luật cũ: `[]v[]` là `[]` + `v` + `[]` (giữ tập cha)
+
+
+def _glob_sub(repl: str, text: str, count: int = 0, unit: "re.Pattern[str]" = GLOB_UNIT_RE) -> str:
+    """Thay đơn vị glob như bash. Chỉ đọc lớp tới `]` cuối để giữ tuyến tính (AUD-HAR-543). `count` 0 = thay hết."""
+    cut = text.rfind("]") + 1
+    head, hits = unit.subn(repl, text[:cut], count)
+    return head + (
+        text[cut:] if count and hits >= count else GLOB_LOOSE_RE.sub(repl, text[cut:], count - hits if count else 0)
+    )
+
+
+TAG_LIKE_RE = re.compile(r"v?[0-9.]*(?:[-+][0-9A-Za-z.+-]*)?")
+GLOB_SEG_RE = re.compile(rf"(?:{GLOB_UNIT_RE.pattern}|[^/:])+")
+
+
+def _glob_segs(word: str) -> List[str]:
+    """Tách `/`, `:` theo hai cách: luật cũ và giữ lớp ký tự nguyên vẹn. Chỉ đọc lớp tới `]` cuối."""
+    cut = word.rfind("]") + 1
+    head, tail = GLOB_SEG_RE.findall(word[:cut]), re.split("[/:]", word[cut:])
+    aware = [*head[:-1], head[-1] + tail[0], *tail[1:]] if head else tail
+    return [*dict.fromkeys([*re.split("[/:]", word), *aware])]
+
+
+def _tag_glob(word: str) -> bool:  # Giữ cả cách hiểu lớp ký tự của bash và của luật cũ.
+    return any(_tag_glob_by(word, unit) for unit in (GLOB_UNIT_RE, GLOB_OLD_RE))
+
+
+def _tag_glob_by(word: str, unit: "re.Pattern[str]") -> bool:  # AUD-SEC-996b, AUD-HAR-541
+    segs = _glob_segs(word) if GLOB_LOOSE_RE.search(word) else []
+    globs = [s for s in segs if GLOB_LOOSE_RE.search(s)]
+    lits = [_glob_sub("", s, unit=unit).lower() for s in globs]  # `nocaseglob`: `V1.2.?` khớp `v1.2.0`
+    only = [  # đoạn chỉ gồm glob và dấu chấm mà bash bung được ra `vX.Y.Z`: có dấu chấm, ≥ 6 đơn vị, hay lớp kèm `*`
+        ("*" in s and ("." in x or "[" in s))
+        or "*" not in s
+        and _glob_sub("\0", s, unit=unit).count("\0") + len(x) >= 6
+        for s, x in zip(globs, lits)
+        if re.fullmatch(r"\.*", x)
+    ]
+    probes = [
+        _glob_sub("0", _glob_sub(b, re.sub(r"\*+", "00", re.sub(r"\*+", a, s, count=1)), 1, unit), unit=unit)
+        for s in globs
+        for a in ("00", "v0")
+        for b in ("0", "v")
+    ]
+    tagged = any(TAG_LIKE_RE.fullmatch(x) and re.search("[v0-9]", x) for x in lits)
+    return tagged or any(only) or any(map(RELEASE_VERSION_TAG.fullmatch, [*segs, *probes]))
+
+
+def _could_be_tag_namespace(namespace: str) -> bool:
+    """Chỉ loại đích tag khi chứng minh được thành phần namespace là tên Git chữ rõ."""
+    return namespace == "tags" or not re.fullmatch(r"(?!\.)(?!.*(?:\.\.|\.lock$))[\w%+,.=@-]+", namespace)
+
+
+def _could_be_tag_ref(ref: str) -> bool:
+    match = re.match(r"refs/([^/]*)/", ref)
+    return not match or _could_be_tag_namespace(match[1])
+
+
+def _ref_tag_expansion(ref: str) -> bool:
+    return ref.startswith(("refs/", "tags/")) and bool(REPLACE_SPLIT_RE.search(ref))
+
+
+def _release_tag_unsafe(name: str) -> bool:
+    """Tag phiên bản ở gốc hay đoạn cuối, hoặc tên tag không đọc chắc (F-144)."""
+    tag = name.strip().removeprefix("refs/").removeprefix("tags/")
+    exact = RELEASE_VERSION_TAG.fullmatch(tag) or RELEASE_VERSION_TAG.fullmatch(tag.rsplit("/", 1)[-1])
+    return bool(exact) or "`" in name or _gh_branch_vague(name) or _tag_glob(name)
+
+
 def _push_ref_rule(ref: str, deleting: bool, cwd: Optional[str] = None) -> Tuple[str, str]:
-    """Một refspec của push: đích là nhánh chính → deny nếu xoá, ask nếu đẩy thẳng. Đích `HEAD`/`@` = nhánh hiện tại."""
+    """Chặn tag phát hành (F-144) và xoá nhánh chính. Đẩy thẳng nhánh chính → hỏi."""
     dst = ref.split(":", 1)[1] if ":" in ref else ref
+    if not deleting and not ref.startswith(":") and _could_be_tag_ref(dst):
+        tag = RELEASE_VERSION_TAG.fullmatch(dst.removeprefix("refs/tags/").removeprefix("tags/"))
+        if tag or _ref_tag_expansion(dst) or _tag_glob(ref):
+            return "deny", RELEASE_TAG_WHY
     dst = dst.removeprefix("refs/").removeprefix("heads/")  # git phân giải `heads/main` thành refs/heads/main
     if dst in ("HEAD", "@"):
         dst = _current_branch(cwd)
@@ -9033,11 +9148,8 @@ def _push_ref_rule(ref: str, deleting: bool, cwd: Optional[str] = None) -> Tuple
     return "ask", "push thẳng nhánh chính — khung yêu cầu đi qua PR"
 
 
-# AUD-SEC-551 (D-407): xoá nhánh/tag remote KHÁC nhánh hiện tại của phiên (`push --delete|-d`, refspec `:<ref>`,
-# `push --prune`, `gh api -X DELETE …/git/refs/…`, graphql `deleteRef`) và viết lại mọi ref (`filter-branch --all`/nhiều
-# ref, `filter-repo`) là hành động khó đảo ngược (nhóm máy chặn, ADR-0018): xoá nhánh của người khác, và xoá được lời từ
-# chối NO-GO chỉ nằm trên nhánh chưa có PR khỏi neo `release-sign` (D-406). Nhánh hiện tại = `_current_branch` ở thư
-# mục của lệnh (như PUSH_MAIN); không biết (không phải repo, detached) → mọi đích là không phải của phiên.
+# AUD-SEC-551 (D-407, ADR-0018): xoá ref remote khác nhánh hiện tại và viết lại nhiều ref đều có thể xoá lời từ chối
+# NO-GO khỏi neo `release-sign` (D-406). Nhánh hiện tại lấy theo thư mục lệnh; không biết → đích là của người khác.
 REF_DESTROY_MARK = "xoá/viết lại ref không phải của phiên"  # dấu của mã REMOTE_DELETE (REASON_CODES)
 REMOTE_DELETE_WHY = (
     REF_DESTROY_MARK + ": xoá `{}` trên remote (nhánh hiện tại: `{}`) — nhánh/tag của người khác, xoá được lời từ chối"
@@ -9101,12 +9213,7 @@ VERDICT_RANK = {"deny": 2, "ask": 1}
 
 
 def _git_help(args: List[str], short_val: str, long_val: Tuple[str, ...]) -> bool:
-    """`-h`/`--help` là tuỳ chọn thật của lệnh git (parse-options đọc mọi vị trí trước `--`, cả trong cụm `-qh`): git in
-    usage rồi thoát 129 trước khi làm gì (AUD-HAR-353). Giá trị của tuỳ chọn ăn giá trị (`-o -h`, `--repo -h`, viết tắt
-    `--recu -h`) và token sau `--` không tính — đo trên git 2.43: `push -o -h` vẫn đẩy, `push main -h` thoát 129.
-    `--end-of-options` (git ≥ 2.24) kết thúc tuỳ chọn như `--` (`_parse_opts` đọc đúng: không tính khi nó là giá trị của
-    `-o`): `-h` sau nó là refspec, không phải trợ giúp (AUD-SEC-614, hồi quy #488). Token chưa giải (`--end-of-options$X`,
-    `$E`, glob) có thể thành `--`/`--end-of-options` lúc chạy nên không hưởng miễn trừ (review lượt 1)."""
+    """Miễn trừ khi parse-options đọc cờ trợ giúp thật (AUD-HAR-353, AUD-SEC-614) và mọi token có số từ cố định."""
     if any(REPLACE_SPLIT_RE.search(a) for a in args):
         return False
     return _has_opt(_parse_opts(args, short_val, long_val)[0], {"-h", "--help"})
@@ -9120,9 +9227,7 @@ def _push_refs(args: List[str]) -> List[str]:
 
 
 def _stricter(a: Tuple[str, str], b: Tuple[str, str]) -> Tuple[str, str]:
-    """Quyết định chặt hơn (deny > ask > cho qua; hoà → `a`). Dùng khi token không đọc được một nghĩa: shlex trả `>` cho
-    cả chuyển hướng lẫn `'>'` trong nháy (tên ref hợp lệ) — `git push origin 2>&1` phải xét như không có refspec,
-    `git push origin '>' main` phải xét `main` (AUD-SEC-102)."""
+    """Quyết định chặt hơn (deny > ask > cho qua), kể cả giữa hai cách đọc token chuyển hướng (AUD-SEC-102)."""
     return b if VERDICT_RANK.get(b[0], 0) > VERDICT_RANK.get(a[0], 0) else a
 
 
@@ -9144,8 +9249,12 @@ def _git_push(args: List[str], cwd: Optional[str] = None) -> Tuple[str, str]:
         return "deny", REMOTE_DELETE_WHY.format(gone, _current_branch(cwd) or "không rõ")
     spread = any("*" in r or r == ":" for r in refs[1:])  # refspec glob, `:` = matching (AUD-SEC-047)
     spread = spread or (PUSH_CONFIG_FLAG in args and not refs[1:])  # cấu hình push chỉ có hiệu lực khi không có refspec
-    if spread or {"--all", "--branches", "--tags"} & set(args):
-        return "ask", PUSH_ALL_WHY
+    spread = spread or bool({"--all", "--branches", "--tags"} & set(args))
+    every = ("ask", PUSH_ALL_WHY) if spread else ("ask", FOLLOW_TAGS_WHY) if "--follow-tags" in args else ("", "")
+    return _stricter(every, _push_refspecs_rule(args, refs, flags, cwd))  # deny theo ref thắng ask PUSH_ALL
+
+
+def _push_refspecs_rule(args: List[str], refs: List[str], flags: str, cwd: Optional[str]) -> Tuple[str, str]:
     deleting = "--delete" in args or "d" in flags
     cfg = ("", "") if refs[1:] or _push_dry_run(args) else _push_cfg_rule(cwd)  # T-3952 F3
     if cfg[0]:
@@ -9416,25 +9525,13 @@ def _git_credential(sub: str, args: List[str]) -> Tuple[str, str]:
     return ("deny", GIT_CRED_WHY) if action and action in args else ("", "")
 
 
-# AUD-SEC-119 (T-3563): Gate mẫu tối ưu đọc script/baseline từ `origin/main` (optimization-loop.md), nhưng ref remote là
-# ref CỤC BỘ: `update-ref refs/remotes/origin/main HEAD`, `fetch . HEAD:refs/remotes/origin/main`, `push . HEAD:origin/main`
-# ghi thẳng nó; `tag`/`branch`/`checkout -b`/`switch -c`/`worktree add -b`/`stash branch`/`update-ref` tạo ref cùng tên mà
-# git giải trước (`$GIT_DIR/<tên>`, `refs/<tên>`, `refs/tags/`, `refs/heads/` trước `refs/remotes/` — gitrevisions). Chặn
-# (deny ở mọi chính sách và mọi pha, không nới ở pha build): ghi/xoá ref dưới `refs/remotes/` (cả `remote set-head <r>
-# <nhánh>|-d` — ADR-0071, D-361; `-a` hỏi máy chủ thì qua), tạo/đổi tên/sao chép ref có tên ngắn `<remote>/…`. Tên remote: `git remote` ở repo của lệnh ∪ REMOTE_NAMES (đọc lỗi vẫn giữ tên mặc định), so
-# không phân biệt hoa thường (macOS: `refs/heads/Origin/main` là cùng file với ref git tìm khi giải `origin/main`).
-# Cho qua: `fetch origin [main]` (refspec cấu hình cập nhật `origin/main`), refspec đúng dạng cấu hình
-# `[+]refs/heads/X:refs/remotes/<R>/X` khi <R> là remote ĐÃ cấu hình (tên khác là đường dẫn: `./origin`); xoá/đổi tên ref
-# giả đi (`branch -D origin/x`, `tag -d`, `branch -dr` — Gate đỏ chứ không xanh giả); upstream/điểm bắt đầu là ref remote.
-# Ghi thẳng `.git/packed-refs`, `.git/refs/remotes/**` và đổi URL/refspec/insteadOf của remote: chặn từ D-366 (khối
-# REMOTE_CFG dưới, GIT_HOOK_PATTERNS). Giới hạn đã biết (lệnh cố ý né, D-015 — harness-files.md): ghi thẳng file
-# `.git/refs/heads|tags/…`/`.git/<remote>/…`, `.git/refs/replace/…`, `fast-import`; ref trong biến/thay lệnh. Alias git (lệnh con khác tên) được mở và xét như lệnh thật
-# (khối "Alias git" dưới); đối số từ stdin (`xargs`/`parallel`/`find -exec {}`) → UNRESOLVED_TARGET (khối "Đối số không
-# thấy"). Giới hạn của alias: tệp cấu hình tạo trong CÙNG lệnh Bash rồi mới dùng (`printf … > f && GIT_CONFIG_GLOBAL=f
-# git y …` — lúc guard đọc, tệp chưa có), lệnh con là biến (`git $S …`), lệnh xoá biến môi trường (`env -i/-u`, `unset`),
-# `includeIf "onbranch:"` định nghĩa alias, thư mục repo là biến (đọc ở gốc dự án), git cũ thiếu một lệnh dựng sẵn trong
-# GIT_BUILTINS (alias trùng tên đó chạy mà guard không tra), alias `!` quét ở thư mục của lệnh chứ không ở gốc repo. Rào
-# thật của vòng tối ưu là `perf trial` (ADR-0052 §7).
+# AUD-SEC-119 (T-3563): Gate tối ưu đọc từ `origin/main`, mà ref remote là ref CỤC BỘ — `update-ref`/`fetch .`/`push .`
+# ghi thẳng nó; `tag`/`branch`/`checkout -b`/`switch -c`/`worktree add -b`/`stash branch` tạo ref cùng tên git giải trước
+# (gitrevisions). Deny mọi chính sách/pha: ghi/xoá ref dưới `refs/remotes/` (cả `remote set-head` — ADR-0071, D-361; `-a`
+# qua), tạo ref tên ngắn `<remote>/…` (tên remote: `git remote` ∪ REMOTE_NAMES, so không phân biệt hoa thường — macOS).
+# Cho qua: `fetch origin [main]`, refspec đúng dạng cấu hình của remote ĐÃ cấu hình, xoá/đổi tên ref giả. Ghi thẳng
+# `.git/…`, đổi URL remote: D-366. Giới hạn đã biết (D-015, alias — nhà: harness-files.md); rào thật: `perf trial`
+# (ADR-0052 §7).
 REMOTE_REF_MARK = "ghi ref theo dõi remote"  # dấu của mã REMOTE_REF_FORGE (REASON_CODES)
 REMOTE_REF_WHY = REMOTE_REF_MARK + " / tạo ref trùng tên remote ({}) — giả `<remote>/<nhánh>` mà Gate đọc (AUD-SEC-119)"
 UNRESOLVED_REF_MARK = "ref đến từ stdin/xargs/find, guard không thấy"  # dấu của UNRESOLVED_TARGET
@@ -9468,13 +9565,16 @@ def _long_match(key: str, opts: Tuple[str, ...]) -> bool:
     return key in opts or (key.startswith("--") and len(key) > 2 and any(o.startswith(key) for o in opts))
 
 
-def _short_cluster(a: str, nxt: List[str], short_val: str) -> Tuple[List[str], List[Tuple[str, str]], int]:
+def _short_cluster(
+    a: str, nxt: List[str], short_val: str, pflag: bool = False
+) -> Tuple[List[str], List[Tuple[str, str]], int]:
     """Một cụm cờ ngắn (`-fb`, `-bx`): (cờ, [(cờ nhận giá trị, giá trị)], số token kế tiếp bị ăn làm giá trị)."""
-    k = next((j for j, c in enumerate(a[1:], 1) if c in short_val), len(a))
+    k = next((j for j, c in enumerate(a[1:], 1) if c in short_val or pflag and a[j + 1 : j + 2] == "="), len(a))
     flags = ["-" + c for c in a[1 : k + 1]]
-    if k == len(a):
+    if k == len(a) or a[k] not in short_val:
         return flags, [], 0
-    took = [a[k + 1 :]] if k + 1 < len(a) else nxt
+    rest = a[k + 1 :]
+    took = [rest.removeprefix("=") if pflag else rest] if rest else nxt
     return flags, [("-" + a[k], v) for v in took], len(took) if k + 1 == len(a) else 0
 
 
@@ -9491,10 +9591,10 @@ def _negate(flags: Set[str], full: str) -> None:
     flags.difference_update(short for name, short in NEGATABLE_SHORT.items() if name.startswith(full))
 
 
-def _parse_opts(args: List[str], short_val: str, long_val: Tuple[str, ...]) -> ParsedOpts:
+def _parse_opts(args: List[str], short_val: str, long_val: Tuple[str, ...], *, pflag: bool = False) -> ParsedOpts:
     """(cờ đã gặp, đối số vị trí, [(tuỳ chọn, giá trị)]) theo kiểu parse-options của git: cụm cờ ngắn dừng ở chữ nhận
     giá trị (`-fb x`, `-bx`), `--opt=v`/`--opt v`, viết tắt tuỳ chọn dài, `--no-<x>` huỷ `--<x>`/cờ ngắn của nó đứng
-    trước, sau `--` là đối số vị trí."""
+    trước, sau `--` là đối số vị trí. pflag dùng tên dài đầy đủ, nhận `-so=v` và chỉ `--` kết thúc cờ."""
     flags: Set[str] = set()
     pos: List[str] = []
     vals: List[Tuple[str, str]] = []
@@ -9502,18 +9602,19 @@ def _parse_opts(args: List[str], short_val: str, long_val: Tuple[str, ...]) -> P
     while i < len(args):
         a, nxt = args[i], args[i + 1 : i + 2]
         i += 1
-        if a in OPTS_END:  # `--end-of-options` (git ≥ 2.24) như `--`; là giá trị của `-o`… thì đã bị tuỳ chọn đó ăn
+        if a == "--" or not pflag and a in OPTS_END:
             return flags, pos + args[i:], vals
         if a.startswith("--"):
             key, eq, val = a.partition("=")
             if key.startswith("--no-") and len(key) > 5:
                 _negate(flags, "--" + key[5:])
             flags.add(key)
-            took = ([val] if eq else nxt) if _long_match(key, long_val) else []
+            takes_value = key in long_val if pflag else _long_match(key, long_val)
+            took = ([val] if eq else nxt) if takes_value else []
             vals += [(key, v) for v in took]
             i += 0 if eq else len(took)
         elif a.startswith("-") and len(a) > 1:
-            short, got, ate = _short_cluster(a, nxt, short_val)
+            short, got, ate = _short_cluster(a, nxt, short_val, pflag)
             flags.update(short)
             vals += got
             i += ate
@@ -9607,10 +9708,16 @@ REPLACE_REF_PREFIX = "refs/replace/"  # `git replace` đổi nội dung mọi l�
 REPLACE_SPLIT_RE = re.compile(r"[$`*?\[{]")  # đối số shell có thể tách/mở rộng thành số từ khác
 
 
+def _ref_name_candidates(pos: List[str]) -> List[str]:
+    """Giữ mọi từ có thể rỗng và từ cố định đầu tiên sau chúng (AUD-HAR-579)."""
+    end = next((i + 1 for i, name in enumerate(pos) if not REPLACE_SPLIT_RE.search(name)), len(pos))
+    return pos[:end]
+
+
 def _update_ref_names(args: List[str], _cwd: Optional[str]) -> RefNames:
     """update-ref: ref là đối số vị trí đầu (cả `-d`); `--stdin` → None."""
     flags, pos, _ = _parse_opts(args, "m", ())
-    return None if _has_opt(flags, {"--stdin"}) else pos[:1]
+    return None if _has_opt(flags, {"--stdin"}) else _ref_name_candidates(pos)
 
 
 def _replace_names(args: List[str], _cwd: Optional[str]) -> RefNames:
@@ -9664,13 +9771,13 @@ def _replace_reading(args: List[str], ambiguous: int = 0) -> List[str]:
 def _symbolic_ref_names(args: List[str], _cwd: Optional[str]) -> RefNames:
     """symbolic-ref: ghi khi có `<tên> <ref>` hoặc xoá (`-d`); một đối số = đọc."""
     flags, pos, _ = _parse_opts(args, "m", ())
-    return pos[:1] if len(pos) > 1 or _has_opt(flags, {"-d", "--delete"}) else []
+    return _ref_name_candidates(pos) if len(pos) > 1 or _has_opt(flags, {"-d", "--delete"}) else []
 
 
 def _tag_names(args: List[str], _cwd: Optional[str]) -> RefNames:
     """tag: tên tag mới là đối số vị trí đầu, trừ chế độ liệt kê/xoá/kiểm (`-l`, `-d`, `-v`, `-n<số>`, `--contains`…)."""
     flags, pos, _ = _parse_opts(args, "mFu", TAG_VALUE_OPTS)
-    return [] if _has_opt(flags, TAG_NO_CREATE) else pos[:1]
+    return [] if _has_opt(flags, TAG_NO_CREATE) else _ref_name_candidates(pos)
 
 
 def _branch_names(args: List[str], _cwd: Optional[str]) -> RefNames:
@@ -9721,20 +9828,42 @@ def _canonical_fetch(repo: str, spec: str, remotes: FrozenSet[str]) -> bool:
 
 
 def _fetch_names(args: List[str], cwd: Optional[str]) -> RefNames:
-    """fetch/pull: đích của refspec tường minh (kể cả `--refmap`), trừ dạng cấu hình của remote đã cấu hình; `--stdin`
-    → None. `fetch origin main` (không `:`) không có đích tường minh."""
-    flags, pos, vals = _parse_opts(args, "joXs", FETCH_VALUE_OPTS)
-    if _has_opt(flags, {"--stdin"}):
+    """Đích refspec tường minh (kể cả `--refmap`), trừ dạng chuẩn của remote đã cấu hình. `--stdin` → None."""
+    read = _fetch_refspecs(args)
+    if read is None:
         return None
-    specs = [s for s in pos[1:] + [v for k, v in vals if _long_match(k, ("--refmap",))] if ":" in s]
+    repo, every = read
+    specs = [s for s in every if ":" in s]
     remotes = _configured_remotes(cwd) if specs else frozenset()
-    repo = pos[0] if pos else ""
     return [s.split(":", 1)[1] for s in specs if not _canonical_fetch(repo, s, remotes)]
 
 
+def _fetch_refspecs(args: List[str]) -> Optional[Tuple[str, List[str]]]:  # (remote, refspec) hoặc None khi đọc stdin
+    flags, pos, vals = _parse_opts(args, "joXs", FETCH_VALUE_OPTS)
+    if _has_opt(flags, {"--stdin"}):
+        return None
+    return (pos[0] if pos else ""), pos[1:] + [v for k, v in vals if _long_match(k, ("--refmap",))]
+
+
+def _fetch_tag_write(sub: str, args: List[str]) -> bool:  # F-144 (AUD-SEC-996), hai cách đọc như _pull_names
+    if sub not in ("fetch", "pull"):
+        return False
+    readings = [args, [a for a in args if a not in OPTS_END]] if sub == "pull" else [args]
+    return any(_fetch_spec_tag(s) for r in readings for s in (_fetch_refspecs(r) or ("", []))[1])
+
+
+def _fetch_spec_tag(spec: str) -> bool:  # Đích trần là nhánh.
+    src, _, dst = spec.lstrip("+").partition(":")
+    short = dst.removeprefix("refs/")
+    tag = short[5:] if short.startswith("tags/") else ""
+    copy = tag == "*" and src.removeprefix("refs/") == "tags/*"
+    return _could_be_tag_ref(dst) and bool(
+        RELEASE_VERSION_TAG.fullmatch(tag) or not copy and _ref_tag_expansion(dst) or _tag_glob(spec)
+    )
+
+
 def _pull_names(args: List[str], cwd: Optional[str]) -> RefNames:
-    """pull chuyển đối số vị trí cho `git fetch` KHÔNG kèm `--`: token sau dấu hết tuỳ chọn của pull lại là tuỳ chọn của
-    fetch (`pull --end-of-options . --stdin`, `pull -- --refmap=… . main`; đo git 2.43) — xét cả hai cách đọc."""
+    """Pull chuyển đối số cho fetch thiếu dấu `--`. Xét cả hai cách đọc (đo git 2.43)."""
     first = _fetch_names(args, cwd)
     second = _fetch_names([a for a in args if a not in OPTS_END], cwd)
     return None if first is None or second is None else first + second
@@ -9794,15 +9923,24 @@ GIT_DIR_SUBS = {"commit", "config", *REMOTE_REF_NAMES}
 
 
 def _remote_ref_rule(sub: str, args: List[str], cwd: Optional[str]) -> Tuple[str, str]:
-    """AUD-SEC-119: deny khi lệnh git ghi ref theo dõi remote hoặc tạo ref trùng tên remote; ref từ stdin hay là file mà
-    `find -exec … {}` tìm thấy (`find refs/remotes -exec git update-ref {} HEAD`) → hỏi (unsure)."""
+    """AUD-SEC-119: chặn ghi ref theo dõi hoặc trùng tên remote. Nguồn stdin và `find -exec … {}` → hỏi."""
     names = REMOTE_REF_NAMES[sub](args, cwd)
     if names is None:
         return "ask", UNRESOLVED_ARGS_WHY.format(sub, "--stdin")
     if any(FIND_FOUND in x for x in names):
         return "ask", UNRESOLVED_ARGS_WHY.format(sub, "đối số `{}` của find -exec")
+    if any(_release_ref_write(sub, name) for name in names) or _fetch_tag_write(sub, args):
+        return "deny", RELEASE_TAG_WHY
     hit = _remote_ref_hit(names, cwd)
     return ("deny", REMOTE_REF_WHY.format(hit) + _fetch_hint(sub, hit)) if hit else ("", "")
+
+
+def _release_ref_write(sub: str, name: str) -> bool:  # D-612: tag phiên bản hay glob bung ra được nó
+    if sub != "tag" and (sub not in ("update-ref", "symbolic-ref") or not _could_be_tag_ref(name)):
+        return False
+    base = name.removeprefix("refs/tags/")
+    may = _tag_glob(name) or GLOB_LOOSE_RE.search(base) and base[:1] in "vV*?[$" and ("*" in base or len(base) > 5)
+    return bool(RELEASE_VERSION_TAG.fullmatch(base) or may or sub != "tag" and _ref_tag_expansion(name))
 
 
 def _fetch_hint(sub: str, hit: str) -> str:
@@ -9815,14 +9953,10 @@ def _fetch_hint(sub: str, hit: str) -> str:
     return f"; dạng được cho qua: `git {sub} <remote đã cấu hình> {spec}`"
 
 
-# D-366 (review #442 🔴, AUD-SEC-523): `perf trial` lấy gốc vòng từ máy chủ `origin` (`ls-remote`) và, ngoại tuyến, từ
-# `refs/remotes/origin/HEAD` — đổi NƠI ref theo dõi remote đến từ là giả gốc vòng như ghi thẳng ref. Chặn (deny, mọi pha):
-# `remote set-url|set-branches` (mọi remote), `remote add|rename|remove|rm` đụng `origin`; `git config` ghi/xoá khoá
-# `remote.<r>.url|pushurl|fetch`, `url.<x>.insteadOf|pushInsteadOf` (mọi phạm vi/tệp), xoá/đổi tên section `remote.*`/
-# `url.*`; cùng khoá đặt một lần (`git -c`, `--config-env`, `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_PARAMETERS` gán cho BẤT KỲ
-# lệnh nào — `GIT_CONFIG_COUNT=1 … python3 xt.py perf trial start`). Ghi thẳng `.git/packed-refs`, `.git/refs/remotes/**`
-# theo luật tệp metadata Git (GIT_HOOK_PATTERNS). Cho qua: đọc (`remote -v`, `config --get remote.origin.url`), `fetch`.
-# Giới hạn còn lại (ADR-0071 §1): cùng uid sửa file trong `.git` ngoài mọi kênh guard thấy — lớp hai là sandbox (ADR-0067).
+# D-366 (review #442 🔴, AUD-SEC-523): `perf trial` lấy gốc vòng từ `origin` — đổi NƠI ref remote đến là giả gốc vòng.
+# Deny mọi pha: `remote set-url|set-branches`, `remote add|rename|remove|rm` đụng `origin`; ghi/xoá khoá
+# `remote.<r>.url|pushurl|fetch`, `url.<x>.insteadOf|pushInsteadOf`, section `remote.*`/`url.*`, cả đặt một lần cho BẤT KỲ
+# lệnh nào. Cho qua: đọc, `fetch`. Giới hạn (ADR-0071 §1): cùng uid sửa `.git` — lớp hai là sandbox (ADR-0067).
 REMOTE_CFG_KEY_RE = re.compile(r"remote\..+\.(?:url|pushurl|fetch)|url\..+\.(?:insteadof|pushinsteadof)", re.I | re.S)
 REMOTE_CFG_WHY = (
     REMOTE_REF_MARK + " gián tiếp: đổi URL/refspec/insteadOf của remote ({}) — gốc vòng `perf trial` (D-366)"
@@ -9865,23 +9999,13 @@ def remote_config_oneshot(argv: List[str], n: List[str], exported: Optional[Dict
     return ("deny", REMOTE_CFG_WHY.format(f"cấu hình một lần `{hit}`")) if hit else ("", "")
 
 
-# Alias git (AUD-SEC-119, review T-3563, review #306): `git -c alias.x=update-ref x refs/remotes/origin/main HEAD` chạy
-# `update-ref` dưới tên khác. Guard mở alias như git (git.c `run_argv` + alias.c `alias_lookup`, đo trên git 2.43): lệnh
-# con dựng sẵn KHÔNG BAO GIỜ là alias; MỌI tên khác — bất kể hình dạng (`a.b`, `y_x.z`, `1.x`) — đều được tra. Bảng
-# alias do CHÍNH git dựng (`_git_alias_table`): `git -C <repo> [-c/--config-env/--git-dir/--bare của lệnh, giữ thứ tự]
-# config --list -z` với môi trường của guard ghi đè bởi biến cấu hình của lệnh (ALIAS_ENV_RE + biến mà `--config-env`
-# trỏ tới; gán đầu lệnh ∪ `export` trước đó) — `GIT_CONFIG_COUNT` (git bỏ `KEY_<i>` với i ≥ COUNT, bỏ hết khi thiếu
-# COUNT), include/includeIf, thứ tự ưu tiên đều do git xử lý. Tên so như alias.c: cả phần sau `alias.` so strcasecmp
-# (subsection `alias.A.B` gọi bằng `git a.b`), mục sau thắng; mục không giá trị bị bỏ qua (git dừng — chiều chặt). Thay
-# vào, lặp tới lệnh dựng sẵn rồi xét bản viết lại như lệnh thật; alias `!` là shell → quét như shell lồng. `git config
-# --list` chỉ đọc tệp: không chạy fsmonitor/pager/hook/credential/textconv (test đối chứng với git thật); khoá chạy lệnh
-# đặt một lần qua mọi kênh là HOOK_BYPASS (`_git_exec_config`). Không giải được (đọc lỗi/quá hạn/hết ngân sách TỔNG
-# ALIAS_SECONDS của cả quyết định, khoá hay giá trị đổi bảng alias là biến/thay lệnh, alias vòng hay sâu quá
-# ALIAS_MAX_DEPTH, lệnh con là file `find` tìm thấy) → UNRESOLVED_TARGET (strict hỏi, mặc định chặn). Đặt alias trỏ
-# `update-ref`, `symbolic-ref` trần hay giá trị đã đủ đối số ghi ref remote (`git config alias.f 'fetch .
-# HEAD:refs/remotes/origin/main'`) → chặn lúc đặt; `tag`/`branch`/`fetch` trần thì chỉ xét được lúc dùng. Danh sách lệnh
-# dựng sẵn: `git --list-cmds=builtins` của git 2.43, đóng — lệnh dựng sẵn của git mới hơn mà danh sách thiếu vẫn bị tra
-# alias (chiều chặt); `git-<tên>` trong PATH được git chạy trước alias, guard vẫn tra alias (chiều chặt).
+# Alias git (AUD-SEC-119, review T-3563, #306): `git -c alias.x=update-ref x …` chạy `update-ref` dưới tên khác. Guard mở
+# alias như git 2.43 (git.c `run_argv`, alias.c `alias_lookup`): lệnh dựng sẵn không bao giờ là alias, mọi tên khác đều
+# tra. Bảng alias do CHÍNH git dựng (`_git_alias_table`: `git config --list -z` với cờ/biến cấu hình của lệnh — chỉ đọc
+# tệp, không chạy hook/pager); tên so strcasecmp, mục sau thắng; lặp tới lệnh dựng sẵn rồi xét bản viết lại; alias `!`
+# quét như shell lồng. Không giải được (lỗi/quá ALIAS_SECONDS, biến/thay lệnh, vòng/sâu quá ALIAS_MAX_DEPTH, file `find`)
+# → UNRESOLVED_TARGET. Đặt alias trỏ `update-ref`/`symbolic-ref` trần hay đủ đối số ghi ref remote → chặn lúc đặt.
+# GIT_BUILTINS: `git --list-cmds=builtins` 2.43, đóng — thiếu thì vẫn tra alias (chiều chặt).
 GIT_BUILTINS = frozenset(
     """add am annotate apply archive bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap
     check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph
@@ -10162,9 +10286,10 @@ GIT_RULES: Dict[str, GitRule] = {
 
 
 # git nhận tuỳ chọn dài viết tắt (`reset --ha`, `push --mirr`, `clean --fo`): viết tắt của tuỳ chọn nguy hiểm → coi là
-# tuỳ chọn đó (AUD-SEC-023). Thứ tự: ngắn trước, để `--forc` thành `--force`.
+# tuỳ chọn đó (AUD-SEC-023). Thứ tự: ngắn trước, để `--forc` thành `--force` (`--fo` không thành `--follow-tags`).
 GIT_DANGER_LONG = (
     *("--all", "--hard", "--tags", "--force", "--prune", "--delete", "--mirror", "--branches", "--discard-changes"),
+    "--follow-tags",
 )
 
 
@@ -10297,6 +10422,39 @@ UNVERIFIED_ASK = "không xác minh được ngoại lệ cứng (ADR-0019): ngư
 # Merge khi `merge-check` báo chưa có review hợp lệ ở head (`eligible` false — ADR-0028; pha build hoãn review nên không
 # rơi vào đây, ADR-0031) → chặn ở chính sách mặc định (AUD-DOC-054).
 REVIEW_MISSING_ASK = "chưa có review hợp lệ ở head (ADR-0028)"
+# ADR-0096: verdict đã đọc được nhưng chưa cho merge khác với lỗi đọc UNVERIFIED. Mã đặt tại nơi sinh,
+# không suy từ lời giải thích; CodedReason giữ mã qua các helper vẫn nhận chuỗi của guard.
+MERGE_BLOCK_CODES = frozenset({"MERGE_INELIGIBLE", "MERGE_HEAD_MISMATCH"})
+
+
+class CodedReason(str):
+    """Lời giải thích có mã nguồn; metadata chỉ sống trong một kết quả, không có trạng thái toàn cục."""
+
+    code: str
+
+    def __new__(cls, text: str, code: str) -> CodedReason:
+        value = super().__new__(cls, text)
+        value.code = code
+        return value
+
+
+def _copy_reason_code(text: str, *sources: object) -> str:
+    """Giữ mã nguồn khi bọc/gom; lý do chặn cũ độc lập ưu tiên hơn mã merge mới (ADR-0096)."""
+    coded = [source.code for source in sources if isinstance(source, CodedReason)]
+    if not coded:
+        return text
+    codes = [source.code if isinstance(source, CodedReason) else reason_code("ask", str(source)) for source in sources]
+    old = next((code for code in codes if code not in MERGE_BLOCK_CODES and POLICY.get(code) == "deny"), "")
+    return CodedReason(text, old or coded[0])
+
+
+def _reason_result(action: str, reason: str) -> Dict[str, object]:
+    out: Dict[str, object] = {"decision": action, "reason": reason}
+    if isinstance(reason, CodedReason):
+        out["code"] = reason.code
+    return out
+
+
 # Bật auto-merge của GitHub (`gh pr merge --auto`, graphql `enablePullRequestAutoMerge`, tool MCP `enable…auto_merge`):
 # GitHub merge khi check xanh mà không ghim head đã đánh giá → deny phẳng ở mọi mức tự chủ, mọi PR, mọi chính sách (kể
 # cả strict), không gọi merge-check (ADR-0036 §3). Tắt auto-merge vẫn cho qua. Chuỗi là dấu của mã `AUTO_MERGE_ENABLE`.
@@ -10314,16 +10472,20 @@ GH_MERGE_VALUE_FLAGS: Tuple[str, ...] = (
     *("--match-head-commit", "-b", "--body", "-F", "--body-file", "-t", "--subject"),
     *("-A", "--author-email", "-R", "--repo"),
 )
-# `-t` của `gh pr merge`, kể cả gộp sau cờ bool ngắn `-s/-m/-r/-d` (pflag: `-st x`, `-dtx` — review #343).
-GH_MERGE_SUBJECT_RE = re.compile(r"-[smrd]*t")
 MERGE_CHECK_TIMEOUT = 90
 # Cờ được phép khi tự merge (AUD-SEC-016): cờ khác (`--admin…`, `--repo`, `--body-file`, `-b`…) → hỏi người.
 # `--delete-branch|-d` bị chặn trước (REMOTE_DELETE, AUD-SEC-565) — không còn trong danh sách.
 MERGE_ALLOW_FLAGS = {"--squash", "-s", "--merge", "-m", "--rebase", "-r", "--match-head-commit"}
-MERGE_SELECTOR_RE = re.compile(r"#?\d+|[A-Za-z0-9._/-]+")
 # Lệnh merge "trơn": một dòng, chỉ chữ/số/dấu an toàn — không `$(…)`, backtick, nháy, heredoc, chuyển hướng, gán biến.
 PLAIN_MERGE_RE = re.compile(r"gh[ \t]+(pr[ \t]+merge|api)([ \t]+[A-Za-z0-9_./#:=@+{}-]+)*")
 # Merge qua REST (phiên chặn GraphQL — `gh pr merge` không chạy được): đúng repo hiện tại, ghim `sha` (409 nếu lệch).
+HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+REPO_COMPONENT = r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*"
+MERGE_FIELDS = {
+    "host": rf"{HOST_LABEL}(?:\.{HOST_LABEL})*",
+    "repo": rf"{REPO_COMPONENT}/(?!\.{{1,2}}\Z)[a-zA-Z0-9_.-]+",
+    "head": "[a-f0-9]{40}",
+}
 REST_MERGE_PATH_RE = re.compile(r"repos/\{owner\}/\{repo\}/pulls/(\d+)/merge")
 MERGE_METHODS = {"squash", "merge", "rebase"}
 # `gh api` ghi (khác GET; `-f`/`-F`/`--input` ngầm là POST) = hành động đối ngoại, kể cả merge qua REST (AUD-SEC-020).
@@ -10339,16 +10501,7 @@ GH_API_VALUE_FLAGS: Tuple[str, ...] = (
 GH_API_BOOL_SHORT = "i"
 
 
-def _flag_value(args: List[str], flag: str) -> Optional[str]:
-    for i, a in enumerate(args):
-        if a == flag and i + 1 < len(args):
-            return args[i + 1]
-        if a.startswith(flag + "="):
-            return a.split("=", 1)[1]
-    return None
-
-
-# Bộ nạp của `py_run` (_lib.sh — giữ GIỐNG HỆT, test so): chạy `main()` của file .py như module, `-I -B` (AUD-SEC-065),
+# Bộ nạp của `py_run` (_lib.sh — giữ GIỐNG HỆT, test so): chạy `main()` của file .py như module, `-I -S -B` (AUD-HAR-572),
 # biên dịch từ nguồn mỗi lần — pyc giả khớp header vẫn chạy thay guard (AUD-SEC-074, #182).
 PY_LOADER = """import sys
 p = sys.argv[1]
@@ -10367,7 +10520,7 @@ sys.exit(m.main())
 def isolated_python() -> List[str]:
     """Đầu lệnh python chạy `main()` của một file cho tiến trình con của guard — như `py_run` của _lib.sh: cách ly,
     biên dịch từ nguồn (không cache bytecode)."""
-    return [sys.executable, "-I", "-B", "-c", PY_LOADER]
+    return [sys.executable, "-I", "-S", "-B", "-c", PY_LOADER]
 
 
 def merge_check(selector: List[str], root: str) -> Dict[str, object]:
@@ -10381,16 +10534,14 @@ def merge_check(selector: List[str], root: str) -> Dict[str, object]:
         ),
         "",
     )
-    cmd = [
-        *isolated_python(),
-        xt,
-        "merge-check",
-        "--json",
-        *(["--pr", selector[0]] if selector else []),
-    ]
+    cmd = [*isolated_python(), xt, "merge-check", "--json", *(["--pr", selector[0]] if selector else [])]
     try:
         env = dict(os.environ, CLAUDE_PROJECT_DIR=root)
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=MERGE_CHECK_TIMEOUT, env=env, check=False)
+        env.pop("GH_REPO", None)
+        env.pop("GH_HOST", None)
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=MERGE_CHECK_TIMEOUT, env=env, cwd=root, check=False
+        )
         data: Dict[str, object] = json.loads(r.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         return {"verdict": "lỗi", "reasons": ["merge-check không chạy được"]}
@@ -10400,52 +10551,30 @@ def merge_check(selector: List[str], root: str) -> Dict[str, object]:
 ADMIN_MERGE_WHY = "gh pr merge --admin vượt ruleset nhánh — máy không dùng, người merge trên GitHub"
 
 
-def _gh_admin_flag(args: List[str]) -> bool:
-    """`--admin` vượt ruleset (lớp đỡ CI) — chặn ở mọi chính sách (T-3532)."""
-    return any(a == "--admin" or a.startswith("--admin=") for a in args)
-
-
-def _gh_auto_flag(args: List[str]) -> bool:
-    """Cờ bật auto-merge của `gh pr merge` (`--auto`, cả dạng gán `--auto=…`) ở bất kỳ vị trí nào — kể cả là giá trị
-    của cờ khác (`-b --auto`): chặn thừa an toàn hơn đoán sai cách gh tách cờ."""
-    return any(a == "--auto" or a.startswith("--auto=") for a in args)
-
-
-def gh_pr_merge_rule(args: List[str], root: str) -> Tuple[str, str]:
-    """`gh pr merge` (ADR-0013): mặc định hỏi người; `allow` chỉ khi `xt.py merge-check` = merge VÀ lệnh ghim đúng
-    head đã kiểm (`--match-head-commit`). `--admin` (vượt ruleset) và `--repo` (repo khác) luôn hỏi. Bật auto-merge
-    (`--auto`, mọi vị trí cờ, kể cả kèm `--admin`/`-R`) → deny phẳng, không gọi merge-check (ADR-0036 §3)."""
-    selector = _positionals(args, GH_MERGE_VALUE_FLAGS)
-    repo = _flag_value(args, "-R") or _flag_value(args, "--repo") or next((a[2:] for a in args if a[:2] == "-R"), "")
+def gh_pr_merge_rule(args: List[str], root: str, plain: bool = True) -> Tuple[str, str]:
+    """`gh pr merge`: kiểm số PR, đích và pin. `--admin` và bật auto-merge luôn chặn (ADR-0102, ADR-0036)."""
+    flags, selector, values = _parse_opts(args, "bFtAR", GH_MERGE_VALUE_FLAGS, pflag=True)
     # Tắt auto-merge (chỉ người bật được): máy phải tắt được — `pr next`/steward `disable-auto-merge` (ADR-0036,
     # LOOP-STOP-005) — không chặn.
-    if args and set(args) - set(selector) == {"--disable-auto"}:
+    if plain and args and set(args) - set(selector) == {"--disable-auto"}:
         return "ask", f"{EXTERNAL_ASK} — tắt auto-merge"
-    if _gh_auto_flag(args):
+    names = {arg.partition("=")[0] for arg in args}  # giữ hai deny phẳng qua mọi cách đọc cờ
+    if "--auto" in names:
         return "deny", AUTO_MERGE_WHY
-    if _gh_admin_flag(args):
+    if "--admin" in names:
         return "deny", ADMIN_MERGE_WHY
-    if _merge_subject_flag(args):
+    if flags & {"-t", "--subject"}:
         return "deny", SQUASH_SUBJECT_WHY
-    sha = _flag_value(args, "--match-head-commit")
-    if sum(a == "--match-head-commit" or a.startswith("--match-head-commit=") for a in args) > 1:
-        sha = None  # gh lấy lần cuối, guard đã kiểm lần đầu — hai pin là không pin
-    flags = sorted({a.split("=", 1)[0] for a in args if a.startswith("-")} - MERGE_ALLOW_FLAGS)
-    if not sha or flags or repo:
-        why = "tự merge cần `--match-head-commit <sha>` từ `xt.py merge-check`, chỉ cờ"
-        return _merge_ask(f"{EXTERNAL_ASK} — {why} {', '.join(sorted(MERGE_ALLOW_FLAGS))}", selector, root, repo)
-    return _merge_verdict(selector, sha, root)
-
-
-def _merge_subject_flag(args: List[str]) -> bool:
-    """`gh pr merge` có `-t`/`--subject` (cả `--subject=x`, `-tx`, `-st'x'` kiểu pflag) — subject squash tường minh; giá
-    trị của cờ khác (`-b "-t x"`) không tính."""
-    skip = False
-    for a in args:
-        if not skip and (a == "--subject" or a.startswith("--subject=") or GH_MERGE_SUBJECT_RE.match(a)):
-            return True
-        skip = not skip and a in GH_MERGE_VALUE_FLAGS
-    return False
+    repos = [v for k, v in values if k in GH_REPO_FLAGS]
+    repo = repos[0] if len(repos) == 1 and repos[0] else "?" if flags.intersection(GH_REPO_FLAGS) else ""
+    pins = [v for k, v in values if k == "--match-head-commit"]
+    extra = {arg for arg in names if arg.startswith("-")} - MERGE_ALLOW_FLAGS
+    if not plain or len(pins) != 1 or extra or repo:
+        why = (
+            f"{EXTERNAL_ASK} — tự merge cần `--match-head-commit <sha>`, chỉ cờ {', '.join(sorted(MERGE_ALLOW_FLAGS))}"
+        )
+        return _merge_ask(why, selector, root, repo, pins, gh_pr=True)
+    return _merge_ask("", selector, root, pins=pins, gh_pr=True)
 
 
 def _rm_rule(args: List[str], root: str = "", cwd: Optional[str] = None) -> Tuple[str, str]:
@@ -10683,8 +10812,6 @@ UNRESOLVED_TARGET_CHARS = set("$`*?[{}")
 
 
 def _local(target: Optional[str], root: str, cwd: Optional[str], typed: bool = True) -> bool:
-    """Đích chắc chắn nằm trong dự án hoặc thư mục tạm (không phải chính gốc thư mục tạm — `chmod -R 777 /tmp` chạm file
-    người khác): thư mục đang đứng biết, không biến/backtick/glob/`{}`, không `~-`."""
     if cwd is None or not target or (typed and UNRESOLVED_TARGET_CHARS & set(target)) or OLDPWD_REF_RE.match(target):
         return False
     if FIND_FOUND in target:  # `find /etc -exec chmod 777 {} +`: file tìm thấy dưới gốc của find, không phải trong cwd
@@ -10735,8 +10862,6 @@ FIND_EXEC_END = (";", "+")  # so bằng `str(t)`: `\;`/`';'` là `LitWord` (ch�
 
 
 def _find_rule(args: List[str], root: str, cwd: Optional[str]) -> Tuple[str, str]:
-    """`find <gốc…> -delete` / `-exec rm … {}`: xoá các file khớp dưới gốc — gốc là `/`, `~` → deny; gốc ngoài dự án
-    → ask. Lệnh trong `-exec … ;|+` còn được quét như lệnh thường (`{}` = một file tìm thấy)."""
     roots, i = _find_parts(args)
     deleting = "-delete" in args[i:]
     for k, a in enumerate(args):
@@ -10746,7 +10871,6 @@ def _find_rule(args: List[str], root: str, cwd: Optional[str]) -> Tuple[str, str
             FIND_FOUND if t == "{}" else t
             for t in itertools.takewhile(lambda t: str(t) not in FIND_EXEC_END, args[k + 1 :])
         ]
-        # lệnh của -exec bắt đầu ở độ sâu 2: còn hai lớp shell lồng (`bash -c '… sh -c "…"'`, review #159)
         verdict = bash_decision(_join_tokens(sub), root, cwd, MAX_NEST - 2)  # dấu trần giữ là toán tử như trước
         if verdict["decision"] in ("deny", "ask"):
             return str(verdict["decision"]), f"find {a}: {verdict['reason']}"
@@ -10767,14 +10891,12 @@ def _find_rule(args: List[str], root: str, cwd: Optional[str]) -> Tuple[str, str
     return ("ask", f"find xoá file ngoài thư mục dự án ({outside[0]})") if outside else ("", "")
 
 
-# D-153: `find` có `-delete`/`-exec…` trong CHUỖI GỐC (không qua token — shlex bỏ dấu thoát nên `\(`, `\;` cắt argv).
 FIND_WORD_RE = re.compile(r"(?<![\w.-])find(?![\w.-])")
 FIND_ACT_RE = re.compile(r"(?<![\w-])-(?:delete|exec|execdir|ok|okdir)(?![\w-])")
 FIND_WRITE_RE = re.compile(r"(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])")
 FIND_EXEC_CMD_RE = re.compile(r"(?<![\w-])-(?:exec|execdir|ok|okdir)(?![\w-])(?:[ \t]+(\S+))?")
 FIND_OUT_RE = re.compile(r"(?<![\w-])-(?:fprint0?|fprintf|fls)[ \t]+(\S+)")
 CD_WORD_RE = re.compile(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w.-])")
-# D-154: -exec từ gốc được miễn khi chỉ chạy các lệnh đọc này (danh sách đóng — không shell/trình thông dịch/xargs/env)
 FIND_ROOT_RO_EXEC = frozenset(
     # không `rg` (`--pre <lệnh>` chạy lệnh tuỳ ý), không `file` (`file -C` ghi magic.mgc)
     "cat grep egrep fgrep ls head tail wc stat du sha256sum sha1sum md5sum basename dirname realpath echo "
@@ -10787,8 +10909,6 @@ FIND_ROOT_WHY = (
 
 
 def _find_starts(rest: str) -> List[str]:
-    """Điểm bắt đầu sau một từ `find` trong chuỗi gốc: bỏ `-H/-L/-P/-O<n>/-D <x>/--`, dừng ở từ bắt đầu bằng `-`, `(`,
-    `\\(`, `!` hay toán tử shell; nháy và `\\` bị bỏ."""
     out: List[str] = []
     words = iter(rest.split("\n", 1)[0].split())
     for w in words:
@@ -10807,24 +10927,19 @@ def _find_starts(rest: str) -> List[str]:
 
 
 def _find_exec_readonly(rest: str) -> bool:
-    """D-154: không `-delete`/`-fprint*`/`-fls` và MỌI `-exec`/`-execdir`/`-ok`/`-okdir` chạy lệnh TÊN TRẦN (không `/`
-    — `./cat` không phải cat) trong `FIND_ROOT_RO_EXEC`; lệnh là `{}`, biến hay thiếu → không miễn."""
+    """D-154 miễn find chỉ đọc khi mọi lệnh con dùng tên trần trong danh sách cho phép."""
     if FIND_WRITE_RE.search(rest):
         return False
     return all(c.strip("'\"") in FIND_ROOT_RO_EXEC for c in FIND_EXEC_CMD_RE.findall(rest))
 
 
 def _find_bad_start(s: str, root: str, cwd: Optional[str], moved: bool) -> bool:
-    """Điểm bắt đầu rỗng/không xác định, tương đối sau `cd`/`pushd`/`popd` trong cùng lệnh, hay chạm gốc/`.git`."""
     unknown = not s or bool(set(s) & UNRESOLVED_TARGET_CHARS) or (moved and not s.startswith(("/", "~")))
     return unknown or _wipes_root(s, root, cwd)
 
 
 def find_root_scan(cmd: str, root: str, cwd: Optional[str]) -> str:
-    """D-153: lý do chặn khi một `find` có hành động xoá/`-exec` bắt đầu từ gốc dự án, tổ tiên hay `gốc/.git`, không có
-    điểm bắt đầu khi đang đứng ở đó, hoặc điểm bắt đầu không xác định (`$`, backtick, glob, `{}`, tương đối sau `cd`);
-    hoặc `-fprint*`/`-fls` ghi vào `gốc/.git`. Quét bản bỏ `"`/`'`/`\\` (`fi""nd`, `f\\ind` vẫn là find). Chữ `find`
-    trong đối số có nháy cũng tính (AUD-SEC-410 mở, D-329): nhiều lệnh chạy chữ đó (`git rebase --exec`, `make --eval`)."""
+    """D-153: quét chuỗi gốc để chặn find thay đổi gốc dự án, `.git` hoặc đích không xác định."""
     norm = re.sub(r"[\"'\\]", "", join_continuations(_data_heredoc_head(cmd)))
     for m in FIND_WORD_RE.finditer(norm):
         rest = norm[m.end() :]
@@ -10840,9 +10955,7 @@ def find_root_scan(cmd: str, root: str, cwd: Optional[str]) -> str:
     return ""
 
 
-# AUD-SEC-889: cả lệnh chỉ là `cat >[>] TỆP <<'D'` (hay `cat <<'D' >[>] TỆP`) — delimiter có nháy (thân không mở rộng),
-# đích chữ trơn, không ống/lệnh khác — thân là dữ liệu ghi ra tệp, không phải lệnh `find`. Dòng thân trùng delimiter
-# (bash đóng heredoc sớm, phần sau là lệnh) → không nhận.
+# AUD-SEC-889: chỉ tách đầu lệnh cat ghi một heredoc dữ liệu, delimiter có nháy và không lặp trong thân.
 DATA_HEREDOC_RE = re.compile(
     r"(cat[ \t]+(?:>>?[ \t]*[\w./-]+[ \t]+<<[ \t]*(['\"])(\w+)\2|<<[ \t]*(['\"])(\w+)\4[ \t]+>>?[ \t]*[\w./-]+))[ \t]*\n"
     r"(.*\n)?(\w+)\n?",
@@ -10860,21 +10973,50 @@ def _data_heredoc_head(cmd: str) -> str:
 
 
 def _find_parts(args: List[str]) -> Tuple[List[str], int]:
-    """(gốc, vị trí bắt đầu biểu thức) của `find`: bỏ tuỳ chọn toàn cục đứng trước gốc (`-H`/`-L`/`-P`, `-D <opt>`,
-    `-O<n>`) — `find -L .autopilot -delete` từng bị đọc thành gốc `.` (reviewer #132)."""
     i = 0
-    while i < len(args) and (args[i] in ("-H", "-L", "-P") or re.fullmatch(r"-O\d", args[i])):
-        i += 1
-    if args[i : i + 1] == ["-D"]:
-        i += 2
+    while i < len(args) and (args[i] in ("-H", "-L", "-P", "-D", "--") or re.fullmatch(r"-O\d", args[i])):
+        i += 2 if args[i] == "-D" else 1
     j = i
-    while j < len(args) and not args[j].startswith(("-", "(", "!")):
+    while j < len(args) and args[j] != "," and not args[j].startswith(("-", "(", "!")):
         j += 1
     return args[i:j] or ["."], j
 
 
+def _find_traversal_check(prefix: List[str], expr: List[str]) -> Optional[Callable[[str], bool]]:
+    """Dò link với trần dùng chung giữa các điểm bắt đầu. True khi chưa chứng minh được cây."""
+    links = next((arg for arg in reversed(prefix) if arg in ("-L", "-P", "-H")), "")
+    if "-files0-from" in expr:
+        return lambda _: True
+    if links != "-L" and "-follow" not in expr:
+        return None
+    depths = [value for flag, value in zip(expr, expr[1:]) if flag == "-maxdepth"]
+    limit = int(depths[0]) if len(depths) == 1 and re.fullmatch(r"[0-9]{1,3}", depths[0]) else OUTSIDE_SCAN_MAX
+    remaining = OUTSIDE_SCAN_MAX
+
+    @functools.cache
+    def uncertain(target: str) -> bool:
+        nonlocal remaining
+        pending = [(target, 0)]
+        while pending and remaining:
+            _tick()
+            path, depth = pending.pop()
+            remaining -= 1
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError:
+                return True
+            if stat.S_ISLNK(mode):
+                return True
+            names = _outside_names(path) if depth < limit and stat.S_ISDIR(mode) else []
+            if names is None or len(pending) + len(names) > remaining:
+                return True
+            pending.extend((os.path.join(path, name), depth + 1) for name in names)
+        return bool(pending)
+
+    return uncertain
+
+
 def _find_delete_roots(args: List[str]) -> List[str]:
-    """Gốc của `find … -delete` / `-exec rm|shred|unlink …`: lệnh xoá file dưới các gốc này (reviewer #132)."""
     roots, i = _find_parts(args)
     deleting = "-delete" in args[i:] or any(
         sub and posixpath.basename(sub[0]) in ("rm", "shred", "unlink") for sub in _find_exec_argvs(["find", *args[i:]])
@@ -10882,35 +11024,16 @@ def _find_delete_roots(args: List[str]) -> List[str]:
     return roots if deleting else []
 
 
-# `find … -exec <lệnh>` chỉ ĐỌC file thì không đụng bằng chứng; lệnh khác (mv, sed -i, sh -c, tee…) coi là có thể ghi.
-FIND_READONLY_EXEC = {
-    *(
-        "cat",
-        "grep",
-        "egrep",
-        "fgrep",
-        "head",
-        "tail",
-        "ls",
-        "wc",
-        "stat",
-        "file",
-        "jq",
-        "diff",
-        "cmp",
-        "echo",
-        "printf",
-    ),
-    *("sha256sum", "sha1sum", "md5sum", "basename", "dirname", "readlink", "realpath", "du", "test", "["),
-}
+FIND_READONLY_EXEC = set(
+    "cat grep egrep fgrep head tail ls wc stat file jq diff cmp echo printf "
+    "sha256sum sha1sum md5sum basename dirname readlink realpath du test [".split()
+)
 FIND_FILE_OUT = {"-fprint", "-fprint0", "-fprintf", "-fls"}  # ghi kết quả vào file (đối số kế tiếp)
 FIND_NAME_TESTS = {"-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-name", "-iname", "-lname"}
 EVIDENCE_NAMES = {"verified.json", "runs.jsonl", "reviews.json"}  # tên đặc thù của file trong `.autopilot/`
 
 
 def _find_name_hints(expr: List[str]) -> List[str]:
-    """`-path './.autopilot/*'`, `-name verified.json`: gốc `.` nhưng bộ lọc chỉ trúng bằng chứng — trả đường dẫn giả
-    `.autopilot/<tên>` để xét như đích ghi."""
     out: List[str] = []
     for k, a in enumerate(expr[:-1]):
         val = expr[k + 1]
@@ -10921,8 +11044,6 @@ def _find_name_hints(expr: List[str]) -> List[str]:
 
 
 def _find_evidence_targets(args: List[str]) -> List[str]:
-    """Đích mà `find` có thể ghi/sửa ngoài việc xoá: `-exec` chạy lệnh không chỉ-đọc dưới các gốc (kể cả bộ lọc trúng
-    bằng chứng), `-fprint FILE`. Chỉ dùng để xét `.autopilot/` (ADR-0026) — gốc `.` thường không phải cổng."""
     roots, i = _find_parts(args)
     expr = args[i:]
     out = [expr[k + 1] for k, a in enumerate(expr[:-1]) if a in FIND_FILE_OUT]
@@ -11256,7 +11377,6 @@ def _gh_api_writes(args: List[str]) -> bool:
 # merge-check (ADR-0036 §3). Regex vẫn khớp `auto_merge`: tool bật/tắt đi qua guard; guard lỗi thì chặn
 # (`_failure_decision`).
 MCP_MERGE_RE = re.compile(r"mcp__.+__\w*(merge_pull_request|auto_merge)\w*")
-MCP_MERGE_KEYS = {"owner", "repo", "pullNumber", "expectedHeadSha", "merge_method", "commit_message"}
 
 
 # Dấu review trên PR mà steward/`pr next` tin (ADR-0027) — chỉ `xt.py pr reviewed` đăng (gọi `gh api` từ tiến trình
@@ -11264,7 +11384,7 @@ MCP_MERGE_KEYS = {"owner", "repo", "pullNumber", "expectedHeadSha", "merge_metho
 # Đúng dạng dấu mà `xt.py` đọc (`head=<40 hex> verdict=…`) hoặc head ghép lúc chạy (`head=$(git rev-parse HEAD)`,
 # `$H`, backtick — re-review #159); mã nguồn/tài liệu nhắc dạng dấu (`head={head}`, `head=<sha>`) không khớp.
 REVIEW_MARK_RE = re.compile(
-    r"<!--\s*xt-review\s+v1\s+head=(?:[0-9a-f]{40}|[$`%][^>]{0,200}?)\s+verdict=(?:clean|blocking|inconclusive|debt|[$`%])"
+    r"<!--\s*xt-review\s+v[0-9]+\s+head=(?:[0-9a-f]{40}|[$`%][^>]{0,200}?)\s+verdict=(?:clean|blocking|inconclusive|debt|[$`%])"
 )
 # `gh api` chỉ khi GHI (cờ trường/`--input`/phương thức ghi) — `gh api … --jq` đọc comment không bị chặn (review #159).
 GH_API_WRITE_TEXT = r"(?:\s-[fF]|\s--(?:field|raw-field|input)\b|\s(?:-X\s*|--method[=\s]+)(?:POST|PATCH|PUT)\b)"
@@ -11296,12 +11416,11 @@ REVIEW_FORGE_WHY = (
     "ghi tay bằng chứng review (dấu `xt-review v1` trên PR) — chỉ `xt.py pr reviewed` đăng (ADR-0026/0027)"
 )
 # Sổ giai đoạn sản phẩm (ADR-0058) — chỉ `xt.py stage …` ghi; duyệt/công nhận giai đoạn là việc của người.
-STAGE_LEDGER = "docs/autopilot/STAGE.json"
 STAGE_APPROVE_WHY = (
     # vế lệnh-con-từ-biến đứng đầu: lý do bị cắt ở trần độ dài khi có lý do chặn khác (AUD-HAR-313)
     "duyệt giai đoạn sản phẩm (`xt.py stage approve`/`init --adopt`; lệnh con lấy từ biến `xt.py $c` cũng tính — viết"
-    " rõ từng lệnh, AUD-HAR-307) — chỉ người, ngoài phiên agent (ADR-0058); `stage approve` dạng chữ rõ được khi"
-    " xt.yaml ở cây VÀ bản đã commit ở nhánh chính khai `stage_approval: agent` (ADR-0069); cũng `loop decide-prod`"
+    " rõ, AUD-HAR-307) — chỉ người, ngoài phiên agent (ADR-0058); `stage approve` chữ rõ (trừ `--design`, ADR-0106)"
+    " được khi xt.yaml ở cây VÀ nhánh chính khai `stage_approval: agent` (ADR-0069); cũng `loop decide-prod`"
     " (AUD-SEC-541)"
 )
 
@@ -11592,19 +11711,19 @@ def _approves_literal(n: List[str]) -> bool:
 # (`xt.parse_plan`, `xt.review_debt` — Kiểm PM-PLAN-001, Gate audit) vẫn qua khi script không có tên/chữ rủi ro.
 # Phân tích tĩnh chữ nguyên văn: tên dựng lúc chạy qua đường guard không thấy vẫn lọt (AUD-SEC-161).
 XT_INPROC_WHY = (
-    "duyệt giai đoạn sản phẩm (AUD-SEC-498) có thể chạy trong tiến trình: script trình thông dịch nạp `xt` (`import xt`"
-    " kèm `main`/`stage`/`approve`/`adopt`/biến môi trường/truy cập động; `runpy`, `import_module`, `exec`/`eval` chữ"
-    " không rõ; `-m runpy xt`) — guard không thấy lệnh con; gọi `python3 scripts/xt.py <lệnh>`"
+    "duyệt giai đoạn sản phẩm/thiết kế (AUD-SEC-498) có thể chạy trong tiến trình: script trình thông dịch nạp `xt`"
+    " (kèm `main`/`stage`/`approve`/biến môi trường/truy cập động; `runpy`, `import_module`, `exec` chữ không rõ) hay"
+    " `xt_design` (mọi cách) — guard không thấy lệnh con; gọi `xt.py <lệnh>`, đọc sổ: `xt.py stage design-check --json`"
 )
 XT_INPROC_DEPTH = 3  # số tầng `exec('…')` lồng đọc lại; sâu hơn → chặt
-# Hàm nạp/chạy mã theo tên hay đường (gọi theo tên hay thuộc tính: `runpy.run_path`, `from runpy import run_path`)
 XT_INPROC_LOADERS = frozenset(
     {"run_path", "run_module", "_run_module_as_main", "_run_code", "spec_from_file_location", "SourceFileLoader"}
     | {"SourcelessFileLoader", "load_source", "load_module", "import_module", "find_spec", "exec_module", "__import__"}
+    | {"resolve_name", "locate", "importfile"}  # AUD-HAR-576
 )
 XT_INPROC_BUILTINS = frozenset({"exec", "eval", "compile", "execfile", "__import__"})  # chỉ khi gọi như builtin
 XT_INPROC_BUILTIN_MODS = frozenset({"builtins", "__builtins__"})  # `builtins.exec(…)`
-XT_INPROC_NAME_RE = re.compile(r"(?:.*[/\\.])?xt(?:\.pyc?)?", re.S)  # `xt`, `scripts.xt`, `scripts/xt.py`
+XT_INPROC_NAME_RE = re.compile(r"(?:.*[/\\.])?xt(?:_design)?(?:\.pyc?)?", re.S)  # `xt`, `scripts.xt_design`, `…/xt.py`
 # Tên/chữ thư viện đọc của xt không cần — đi cùng `import xt` thì chặn (gọi CLI, sửa biến agent, truy cập động)
 XT_INPROC_RISKY_RE = re.compile(
     r"main|stage|approv|adopt|sign|release|decide|prod|environ|putenv|unsetenv|CLAUDE|AI_AGENT|agent_session|[gsd]etattr"
@@ -11613,9 +11732,8 @@ XT_INPROC_RISKY_RE = re.compile(
     r"|builtins|modules|__loader__|__spec__",
     re.I,
 )
-# Script không phải Python hợp lệ: luật chữ (`import … xt`, tên hàm nạp)
 XT_INPROC_TEXT_RE = re.compile(
-    r"\b(?:import|from)\b[^;\n]*\bxt\b(?![\w-])|\b(?:runpy|run_path|run_module|spec_from_file_location"
+    r"\b(?:import|from)\b[^;\n]*\bxt(?:_design)?\b(?![\w-])|\b(?:runpy|run_path|run_module|spec_from_file_location"
     r"|Source(?:less)?FileLoader|load_source|import_module|__import__|execfile)\b"
 )
 RUNPY_OPT_RE = re.compile(r"-[A-Za-z]*m(runpy)?")  # `-m runpy`, `-mrunpy`, `-Bm runpy`
@@ -11627,9 +11745,7 @@ def _xt_inproc_text(script: str) -> bool:
 
 
 def _xt_inproc_python(script: str, depth: int) -> bool:
-    """Script Python nạp `xt` trong tiến trình theo cách guard không thấy lệnh con: lời gọi hàm nạp có đối số không rõ
-    hay trỏ `xt`, hoặc `import xt` kèm tên/chữ rủi ro. Không phải Python → luật chữ; `exec('…')` lồng đọc lại tới
-    `XT_INPROC_DEPTH` tầng, sâu hơn thì chặt."""
+    """Phân tích AST để phát hiện nạp mã trong tiến trình, dùng luật chữ nếu cú pháp lỗi."""
     import ast
 
     if depth >= XT_INPROC_DEPTH:
@@ -11644,8 +11760,7 @@ def _xt_inproc_python(script: str, depth: int) -> bool:
 
 
 def _xt_loader_call(call: Any, depth: int) -> bool:
-    """`call` (ast.Call) là hàm nạp mã mà một đối số không phải chữ nguyên văn, là tên/đường `xt`, có mở rộng shell,
-    hay (cho `exec('…')`) là script lại nạp `xt`."""
+    """Lời gọi hàm nạp mã có đích không tĩnh, đích được bảo vệ hoặc mã nạp lồng."""
     import ast
 
     f = call.func
@@ -11655,23 +11770,27 @@ def _xt_loader_call(call: Any, depth: int) -> bool:
     if name not in XT_INPROC_LOADERS and not (builtin and name in XT_INPROC_BUILTINS):
         return False
     for a in [*call.args, *(k.value for k in call.keywords)]:
-        v = a.value if isinstance(a, ast.Constant) else None
         if not isinstance(a, ast.Constant):
             return True
+        v = a.value
         text = v.decode("utf-8", "replace") if isinstance(v, bytes) else v if isinstance(v, str) else ""
         if XT_INPROC_NAME_RE.fullmatch(text) or _opaque(text) or (text and _xt_inproc_python(text, depth + 1)):
             return True
+        if name in ("resolve_name", "locate"):
+            module = text.partition(":")[0] if name == "resolve_name" else ".".join(filter(None, text.split(".")))
+            if re.match(rf"(?:{XT_INPROC_NAME_RE.pattern})(?=\.|\Z)", module, XT_INPROC_NAME_RE.flags):
+                return True
     return False
 
 
 def _xt_imports(node: Any) -> bool:
-    """`import xt`, `import scripts.xt`, `from xt import …`, `from scripts import xt`."""
+    """`import xt`, `import scripts.xt`, `from xt import …`, `from scripts import xt` — cả `xt_design` (ADR-0108)."""
     import ast
 
     if isinstance(node, ast.Import):
-        return any("xt" in a.name.split(".") for a in node.names)
+        return any({"xt", "xt_design"} & set(a.name.split(".")) for a in node.names)
     if isinstance(node, ast.ImportFrom):
-        return "xt" in (node.module or "").split(".") or any(a.name == "xt" for a in node.names)
+        return bool({"xt", "xt_design"} & {*(node.module or "").split("."), *(a.name for a in node.names)})
     return False
 
 
@@ -11683,8 +11802,8 @@ def _xt_risky(node: Any) -> bool:
         words = [node.name, node.asname or ""]
     elif isinstance(node, ast.Constant):
         words = [node.value] if isinstance(node.value, str) else []
-    else:
-        words = [getattr(node, "id", "") if isinstance(node, ast.Name) else getattr(node, "attr", "")]
+    else:  # Name.id, Attribute.attr, ImportFrom.module — `xt_design` có chữ `sign`: mọi lần nạp đều chặn (ADR-0108)
+        words = [getattr(node, k, None) or "" for k in ("id", "attr", "module")]
     return any(w == "*" or XT_INPROC_RISKY_RE.search(w) for w in words if w)
 
 
@@ -12338,18 +12457,7 @@ def mcp_decision(tool_name: str, tool_input: Dict[str, object], root: str) -> Tu
         return "deny", f"Lệnh bị khung chặn ({AUTO_MERGE_WHY}): {tool_name}"
     if "disable" in tool_name:  # tắt auto-merge do người bật: máy phải tắt được (ADR-0036, LOOP-STOP-005) — không chặn
         return "ask", f"{EXTERNAL_ASK} — tắt auto-merge qua MCP ({tool_name})"
-    # Chỉ server GitHub chính (`mcp__github__…`): server khác cùng tên tool có thể trỏ host khác với repo merge-check đọc.
-    if not tool_name.startswith("mcp__github__"):
-        return "ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: merge qua server MCP khác ({tool_name})"
-    ask = f"{EXTERNAL_ASK} — merge PR qua MCP ({tool_name}) cần `expectedHeadSha` + `xt.py merge-check` = merge"
-    n, sha = tool_input.get("pullNumber"), tool_input.get("expectedHeadSha")
-    owner, repo = tool_input.get("owner"), tool_input.get("repo")
-    ok = tool_name == "mcp__github__merge_pull_request" and not set(tool_input) - MCP_MERGE_KEYS
-    ok = ok and type(n) is int and n > 0 and isinstance(sha, str) and bool(sha)
-    ok = ok and isinstance(owner, str) and isinstance(repo, str)
-    if not ok or tool_input.get("merge_method", "squash") not in MERGE_METHODS:
-        return _mcp_merge_ask(ask, tool_input, root)
-    return _merge_verdict([str(n)], str(sha), root, f"{owner}/{repo}")
+    return _mcp_merge_target(tool_name, tool_input, root)
 
 
 MCP_MAIN_BRANCHES = frozenset({"main", "master", "refs/heads/main", "refs/heads/master"})
@@ -12365,38 +12473,163 @@ def _mcp_main_write_why(tool_name: str, tool_input: Dict[str, object]) -> str:
     return ""
 
 
-def _mcp_merge_ask(why: str, tool_input: Dict[str, object], root: str) -> Tuple[str, str]:
-    """Tool MCP merge mà guard không tự cho phép: vẫn kiểm `hard` khi đọc được PR (số nguyên dương + owner/repo)."""
-    n, owner, repo = tool_input.get("pullNumber"), tool_input.get("owner"), tool_input.get("repo")
-    if type(n) is int and n > 0 and isinstance(owner, str) and isinstance(repo, str):
-        return _merge_ask(why, [str(n)], root, f"{owner}/{repo}")
-    return "ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: tool MCP merge không rõ PR/repo"
+def _mcp_merge_target(tool: str, inp: Dict[str, object], root: str) -> Tuple[str, str]:
+    if not tool.startswith("mcp__github__"):
+        return "ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: merge qua server MCP khác ({tool})"
+    n, owner, repo = (inp.get(k) for k in ("pullNumber", "owner", "repo"))
+    if type(n) is not int or n <= 0 or not all(isinstance(k, str) and k and "/" not in k for k in (owner, repo)):
+        return "ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: tool MCP merge không rõ PR/repo"
+    _, gate = _hard_gate([str(n)], root, f"{owner}/{repo}")
+    return gate if gate[0] else ("ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: không có host MCP đã xác minh; dùng REST")
 
 
-def _hard_reasons(d: Dict[str, object]) -> str:
-    raw = d.get("hard")
+GH_MERGE_ENV = contextvars.ContextVar("gh_merge_env", default=("", "", "", "", False))
+GH_SELECTORS = ("GH_REPO", "GH_HOST")
+GH_SELECTOR_ASSIGN = re.compile(r"""(GH_HOST|GH_REPO)=(['"]?)([A-Za-z0-9_./-]*)\2""")
+
+
+@functools.lru_cache(maxsize=16)
+def _gh_shell_commands(script: str) -> Tuple[SimpleCmds, Dict[Tuple[str, ...], int]]:
+    """Ghép argv đang quét với đúng tiền tố của tầng shell. Hai lần có cùng argv thì không suy ra vị trí."""
+    lead, commands = _simple_commands(_raw_tokens(script) or [])
+    positions: Dict[Tuple[str, ...], int] = {}
+    if not lead and "\r" not in script:
+        for i, (words, _) in enumerate(commands):
+            key = tuple(map(_dequote, words))
+            positions[key] = -1 if key in positions else i
+    return commands, positions
+
+
+def _gh_unexported(words: List[str]) -> List[str]:
+    """Tên mất bằng chứng export; gán trần có thể chỉ đặt biến cục bộ."""
+    if words[0] == "unset" or words[:2] in (["export", "-n"], ["declare", "+x"]):
+        names = words[1:] if words[0] == "unset" else words[2:]
+        return names if all(name in GH_SELECTORS for name in names) else []
+    args = words[1:] if words[0] == "declare" else words
+    return [word.partition("=")[0] for word in args] if all(map(GH_SELECTOR_ASSIGN.fullmatch, args)) else []
+
+
+def _gh_prior_step(exports: Dict[str, str], words: List[str]) -> bool:
+    """Chỉ nối bước có hiệu ứng biết chắc. Một cd dùng làm điều kiện phải vào được thư mục chữ tuyệt đối."""
+    if words == ["true"]:
+        return True
+    if words[:1] == ["cd"]:
+        return len(words) == 2 and posixpath.isabs(words[1]) and _enterable_dir(words[1])
+    if names := _gh_unexported(words):
+        exports.update(dict.fromkeys(names, ""))
+        return True
+    start = 2 if words[:2] == ["declare", "-x"] else 1
+    if start == 1 and words[0] != "export":
+        return False
+    for word in words[start:]:
+        assign = GH_SELECTOR_ASSIGN.fullmatch(word)
+        if not assign:
+            return False
+        exports[assign[1]] = assign[3]
+    return True
+
+
+def _gh_literal_exports(script: str, argv: List[str]) -> Optional[Dict[str, str]]:
+    commands, positions = _gh_shell_commands(script)
+    end = positions.get(tuple(argv), -1)
+    if end < 0:
+        return None
+    exports: Dict[str, str] = {}
+    for words, after in commands[:end]:
+        if any(sep not in (";", "&&", "\n") for sep in after) or not _gh_prior_step(exports, words):
+            return None
+    return exports
+
+
+def _gh_nested_entry(script: str, child: str) -> bool:
+    # Thay lệnh kế thừa thuộc tính readonly. Chỉ nhận thân thực sự được chạy từ một lệnh cha đơn.
+    commands, positions = _gh_shell_commands(script)
+    if len(commands) != 1 or not positions:
+        return False
+    words = commands[0][0]
+    if words[:2] in (["bash", "-c"], ["sh", "-c"]):
+        return len(words) == 3 and _dequote(words[2]) == child
+    return words[-1] in (f'"$({child})"', f"$({child})") and all(
+        re.fullmatch(r"[-A-Za-z0-9_./%+]+", _dequote(word)) for word in words[:-1]
+    )
+
+
+def _gh_merge_env(argv: List[str], root: str, cwd: Optional[str]) -> Tuple[str, str, str, str, bool]:
+    scripts = SHADOW.get()
+    exports = (
+        _gh_literal_exports(scripts[-1], argv)
+        if scripts and all(_gh_nested_entry(a, b) for a, b in zip(scripts, scripts[1:]))
+        else None
+    )
+    # Phân biệt biến không đặt ở argv với biến đã bị env -u/-i/exec -c gỡ. Chỉ env chạy riêng mới bỏ qua readonly.
+    inherit = "\0"
+    env = dict.fromkeys(GH_SELECTORS, inherit)
+    _strip_prefixes(argv, merge_env=env, shell_assigns=exports is not None)
+    qualified = env["GH_REPO"].count("/") == 2
+    for key in GH_SELECTORS:
+        if env[key] == inherit:
+            ambient = os.environ.get(key, "") if len(scripts) == 1 else ""
+            env[key] = exports.get(key, ambient) if exports is not None else ""
+    return env["GH_REPO"], env["GH_HOST"], root, cwd or "", qualified
+
+
+def _merge_checkout_same(root: str, cwd: str) -> bool:
+    if os.path.realpath(cwd) == os.path.realpath(root):
+        return True
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    cmd = ["git", "rev-parse", "--show-toplevel"]
+    try:
+        a, b = (
+            subprocess.check_output(cmd, cwd=d, env=env, stderr=subprocess.DEVNULL, timeout=5).strip()
+            for d in (root, cwd)
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(a) and a == b
+
+
+def _merge_reasons(d: Dict[str, object], key: str) -> str:
+    raw = d.get(key, "")
     return "; ".join(str(x) for x in raw) if isinstance(raw, list) else str(raw)
 
 
-def _hard_gate(selector: List[str], root: str, repo: str = "") -> Tuple[Dict[str, object], Tuple[str, str]]:
-    """(kết quả merge-check, chặn): `hard` → ask mang `HARD_ASK`; không xác minh được — selector lạ (URL, nhiều PR),
-    merge-check không trả `hard` (lỗi mạng/không đọc được PR), repo khác repo merge-check kiểm — → ask mang
-    `UNVERIFIED_ASK`; cả hai thành deny ở chính sách mặc định (ADR-0019). Không ngoại lệ cứng → ('', '')."""
-    if len(selector) > 1 or not all(MERGE_SELECTOR_RE.fullmatch(s) for s in selector):
+def _hard_gate(selector: List[str], root: str, repo: str) -> Tuple[Dict[str, object], Tuple[str, str]]:
+    """Giữ lý do ngoại lệ cứng, không đọc được kiểm, thiếu review và verdict trước khi xét đích."""
+    if len(selector) != 1 or not re.fullmatch(r"[1-9][0-9]*", selector[0]):
         return {}, ("ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: PR không rõ ({' '.join(selector)[:80]})")
     d = merge_check(selector, root)
     if d.get("hard"):  # ADR-0019: kiểm trước verdict để chính sách ADR-0018 chặn thay vì cho qua
-        return d, ("ask", f"{EXTERNAL_ASK} — {HARD_ASK}: {_hard_reasons(d)}")
-    raw = d.get("reasons")
+        return d, ("ask", f"{EXTERNAL_ASK} — {HARD_ASK}: {_merge_reasons(d, 'hard')}")
     if "hard" not in d:
-        why = "; ".join(str(x) for x in raw) if isinstance(raw, list) else ""
+        why = _merge_reasons(d, "reasons")
         return d, ("ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: merge-check {d.get('verdict')}: {why}")
-    if repo and str(d.get("repo", "")).lower() != repo.lower():
-        return d, (
-            "ask",
-            f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: merge-check kiểm repo {d.get('repo') or '?'}, không phải {repo}",
-        )
-    return d, ("", "")
+    slug = repo.split("/", 1)[1] if repo.count("/") == 2 else repo
+    if slug and str(d.get("repo", "")).lower() != slug.lower():
+        return d, ("ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: repo yêu cầu khác repo đã kiểm")
+    block = _review_block(d) or _ineligible_merge(d)
+    return d, ("ask", block) if block else ("", "")
+
+
+def _merge_target_ok(d: Dict[str, object], selector: List[str], repo: str, host: str, gh_pr: bool) -> bool:
+    inherited_repo, inherited_host, root, cwd, qualified = GH_MERGE_ENV.get()
+    repo = repo or (
+        inherited_repo if inherited_repo and (qualified and gh_pr or cwd and _merge_checkout_same(root, cwd)) else ""
+    )
+    if repo.count("/") == 2:
+        repo_host, repo = repo.split("/", 1)
+        host = host or repo_host
+    host = host or inherited_host
+    if gh_pr and host.lower().startswith("www."):  # gh pr bỏ `www.` khi đọc selector repo; gh api dùng đúng hostname
+        return False
+    number = selector[0]
+    pr = d.get("pr")
+    fields = ((d.get(k), pattern) for k, pattern in MERGE_FIELDS.items())
+    complete = all(isinstance(v, str) and re.fullmatch(pattern, v, re.ASCII) for v, pattern in fields)
+    if type(pr) is not int or pr <= 0 or not complete:
+        return False
+    return str(pr) == number and all(
+        want and want.lower() == str(d.get(key)).lower() for want, key in ((repo, "repo"), (host, "host"))
+    )
 
 
 def _review_block(d: Dict[str, object]) -> str:
@@ -12411,35 +12644,43 @@ def _review_block(d: Dict[str, object]) -> str:
     return ""
 
 
-def _merge_ask(why: str, selector: List[str], root: str, repo: str = "") -> Tuple[str, str]:
-    """Merge mà guard không tự cho phép (thiếu ghim, cờ lạ, repo khác…): ask `why` — trừ khi chạm/không xác minh được
-    ngoại lệ cứng (AUD-SEC-044) hoặc PR chưa có review hợp lệ ở head (AUD-HAR-093: cùng luật với merge ghim head) thì
-    ask mang dấu chặn."""
+def _merge_ask(
+    why: str,
+    selector: List[str],
+    root: str,
+    repo: str = "",
+    pins: Iterable[str] = (),
+    host: str = "",
+    *,
+    gh_pr: bool = False,
+) -> Tuple[str, str]:
+    """Kiểm mọi đường merge (ADR-0096, ADR-0102). `why` rỗng cho phép tự merge khi đích và pin đã khớp."""
     d, gate = _hard_gate(selector, root, repo)
     if gate[0]:
         return gate
-    block = _review_block(d)
-    return ("ask", block) if block else ("ask", why)
+    pins = tuple(pins)
+    head = d.get("head")
+    if (
+        isinstance(head, str)
+        and re.fullmatch(MERGE_FIELDS["head"], head)
+        and (pin := next((v for v in pins if head != v), None)) is not None
+    ):
+        return "ask", CodedReason(f"{EXTERNAL_ASK} — head đã kiểm {d.get('head')} khác {pin}", "MERGE_HEAD_MISMATCH")
+    if not _merge_target_ok(d, selector, repo, host, gh_pr):
+        return "ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: cần host/repo/PR tường minh; dùng lệnh REST từ pr next"
+    if len(pins) != 1:
+        return "ask", CodedReason(
+            f"{EXTERNAL_ASK} — cần đúng pin HEAD từ pr next (--match-head-commit / sha)", "UNVERIFIED"
+        )
+    return ("ask", why) if why else ("allow", "merge-check: head đã ghim")
 
 
-def _merge_verdict(selector: List[str], sha: str, root: str, repo: str = "") -> Tuple[str, str]:
-    """`allow` khi `xt.py merge-check` (PR theo selector; rỗng = nhánh hiện tại) trả merge, head đã kiểm = `sha` (và repo
-    trùng nếu có), không thuộc/không mù ngoại lệ cứng (`_hard_gate` — mặc định thành deny, ADR-0019); không thì ask."""
-    d, gate = _hard_gate(selector, root, repo)
-    if gate[0]:
-        return gate
-    raw = d.get("reasons")
-    reasons = "; ".join(str(x) for x in raw) if isinstance(raw, list) else ""
-    # Điều kiện merge một nhà (ADR-0028): thiếu review hợp lệ ở head → mã chặn, không phải ask thường bị chính sách mặc
-    # định cho qua (AUD-DOC-054). Kiểm trước nhánh `verdict != merge` (`_review_block`).
-    block = _review_block(d)
-    if block:
-        return "ask", block
-    if d.get("verdict") != "merge":
-        return "ask", f"{EXTERNAL_ASK} — merge-check: {d.get('verdict')}: {reasons}"
-    if d.get("head") != sha:
-        return "ask", f"{EXTERNAL_ASK} — head đã kiểm {d.get('head')} khác {sha}"
-    return "allow", f"merge-check: {reasons}"
+def _ineligible_merge(d: Dict[str, object]) -> str:
+    """ADR-0096: quyết định chưa cho merge phải giữ được qua chính sách mặc định, kể cả đường thiếu pin/cờ lạ."""
+    if d.get("verdict") == "merge":
+        return ""
+    reasons = _merge_reasons(d, "reasons")
+    return CodedReason(f"{EXTERNAL_ASK} — merge-check: {d.get('verdict')}: {reasons}", "MERGE_INELIGIBLE")
 
 
 def _gh_api_merge_rule(args: List[str], root: str) -> Tuple[str, str]:
@@ -12460,7 +12701,8 @@ def _gh_api_merge_rule(args: List[str], root: str) -> Tuple[str, str]:
     bad = not m or _gh_api_methods(args) != ["PUT"] or flags or len(fields) != len(pairs) or not fields.get("sha")
     if bad or set(fields) - {"sha", "merge_method"} or fields.get("merge_method", "squash") not in MERGE_METHODS:
         return _gh_api_merge_like(args, pos, ask, root)
-    return _merge_verdict([m[1]], fields["sha"], root) if m else ask
+    host = GH_MERGE_ENV.get()[1] or "?"  # GH_REPO không thay host HTTP của `gh api`
+    return _merge_ask("", [m[1]], root, pins=[fields["sha"]], host=host) if m else ask
 
 
 # Merge qua `gh api`: REST `repos/<chủ>/<repo>/pulls/N/merge` (cả `{owner}/{repo}`; theo id `repositories/<id>/…` —
@@ -12515,8 +12757,26 @@ def _gh_api_merge_like(args: List[str], pos: List[str], ask: Tuple[str, str], ro
         return ask
     if m[1] is None:  # merge theo id repo: merge-check không ánh xạ được chủ/tên — như graphql merge (N1)
         return "ask", f"{EXTERNAL_ASK} — {UNVERIFIED_ASK}: merge qua `repositories/<id>` (không đọc được chủ/tên repo)"
-    repo = "" if m[1] == "{owner}/{repo}" else m[1]
-    return _merge_ask(ask[1], [m[2]], root, repo)
+    host, pins = _rest_merge_options(args, pos[0])
+    return _merge_ask(ask[1], [m[2]], root, _rest_merge_repo(m[1]), pins, host or GH_MERGE_ENV.get()[1] or "?")
+
+
+def _rest_merge_repo(repo: str) -> str:
+    return "" if repo == "{owner}/{repo}" else repo  # placeholder chỉ tin GH_REPO trong cùng worktree
+
+
+def _rest_merge_options(args: List[str], endpoint: str) -> Tuple[str, List[str]]:
+    _, _, opts = _parse_opts(args, "fFXHqtpR", GH_API_VALUE_FLAGS)
+    hosts = [v for k, v in opts if k == "--hostname"]
+    host = hosts[0] if len(hosts) == 1 else "?" if hosts else ""
+    if "://" in endpoint:
+        url_host = endpoint.partition("://")[2].partition("/")[0].lower()
+        url_host = "github.com" if url_host == "api.github.com" else url_host
+        host = "?" if hosts and hosts != [url_host] else url_host
+    fields = [value for key, value in opts if key in ("-f", "-F", "--raw-field", "--field")]
+    if any(k == "--input" for k, _ in opts) or any(value.startswith("sha[") for value in fields):
+        return host, []  # không chứng minh được SHA là trường đơn trong thân PUT
+    return host, [value.removeprefix("sha=") for value in fields if value.startswith("sha=")]
 
 
 GH_REPO_FLAGS = ("-R", "--repo")
@@ -12823,6 +13083,8 @@ def _gh_own_rule(args: List[str], root: str, cwd: str) -> Tuple[str, str]:
         return "deny", branch
     if merged is not None:
         return merged
+    if _gh_release_cli_tag(args):
+        return "deny", RELEASE_TAG_WHY
     if args[:2] == ["alias", "import"]:  # `alias set`: ADR-0063 lát C chặn trước
         return "ask", "gh alias đặt lệnh tắt — guard không thấy lệnh thật khi alias chạy"
     if args[:2] == ["repo", "sync"] and _gh_sync_force(args[2:]):
@@ -12838,7 +13100,105 @@ def _gh_merge_rule(args: List[str], root: str) -> Optional[Tuple[str, str]]:
         helped = _gh_help_asked(args[2:], GH_MERGE_VALUE_FLAGS, "dmrs")
         return ("", "") if helped else gh_pr_merge_rule(args[2:], root)
     rest = _gh_pr_sub(args, "merge", args[:1] == ["pr"] and "merge" in args[2:4])
-    return None if rest is None else _pr_flag_merge_rule(args, rest, root)
+    return None if rest is None else gh_pr_merge_rule(rest, root, False)
+
+
+# F-144: cờ ăn giá trị của `gh release edit` (gh 2.89 `--help`).
+GH_RELEASE_EDIT_VALUE_OPTS = (
+    *("-t", "--title", "-n", "--notes", "-F", "--notes-file", "--target", "--discussion-category", "--tag"),
+    *("-R", "--repo", "--hostname"),
+)
+PFLAG_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})  # strconv.ParseBool của pflag
+
+
+def _gh_release_cli_tag(args: List[str]) -> bool:
+    """F-144: `release create|new` có từ là tag phiên bản hay tag (đối số vị trí đầu) không đọc được; `edit` đổi tag
+    (`--tag`) hay phát hành bản nháp (`--draft=false`: GitHub tạo tag) với tag phiên bản/không đọc được."""
+    if args[:1] != ["release"] or args[1:2] not in (["create"], ["new"], ["edit"]):
+        return False
+    rest = args[2:]
+    if args[1] != "edit":
+        valued = (*GH_UPLOADS[("release", "create")], *GH_GLOBAL_VALUE_OPTS)
+        words, pos = _gh_release_create_words(rest, valued)
+        first = _positionals(rest, valued)[:1] + pos[:1]  # cách đọc cũ ∪ pflag
+        return any(RELEASE_VERSION_TAG.fullmatch(word) for word in words) or any(map(_release_tag_unsafe, first))
+    tags = _flag_values(rest, ("--tag",))
+    if any(a.startswith("--draft=") and a.partition("=")[2] not in PFLAG_TRUE for a in rest):
+        tags += _positionals(rest, GH_RELEASE_EDIT_VALUE_OPTS)[:1]
+    return any(map(_release_tag_unsafe, tags))
+
+
+GH_RELEASE_CREATE_SHORT_BOOL = frozenset("dp")  # gh 2.95 `release create --help`
+
+
+def _gh_release_create_words(rest: List[str], valued: Tuple[str, ...]) -> Tuple[List[str], List[str]]:
+    """(từ trừ giá trị cờ, đối số vị trí) như pflag (AUD-SEC-998: `-pn --title v1.2.3` — tag `v1.2.3`); chữ lạ trong
+    cụm → (`rest`, [])."""
+    shorts = frozenset(o[1] for o in valued if len(o) == 2)
+    words: List[str] = []
+    pos: List[str] = []
+    i = 0
+    while i < len(rest):
+        a, i = rest[i], i + 1
+        if a == "--":
+            return words + rest[i:], pos + rest[i:]
+        eats = _pflag_eats(a, valued, shorts)
+        if eats is None:
+            return rest, []
+        words.append(a)
+        pos += [] if a.startswith("-") and len(a) > 1 else [a]
+        i += eats
+    return words, pos
+
+
+def _pflag_eats(a: str, valued: Tuple[str, ...], shorts: FrozenSet[str]) -> Optional[int]:
+    """Số từ kế `a` nuốt (0/1); chữ lạ trong cụm → None."""
+    if a[:2] == "--":
+        return int("=" not in a and a in valued)
+    if a[:1] != "-" or len(a) == 1:
+        return 0
+    body = a[1:]
+    for j, c in enumerate(body):
+        if c in shorts:
+            return int(j + 1 == len(body))  # giữa cụm: phần còn lại là giá trị
+        if c not in GH_RELEASE_CREATE_SHORT_BOOL:
+            return None
+        if body[j + 1 : j + 2] == "=":  # `-p=true`
+            return 0
+    return 0
+
+
+def _gh_release_split(cmd: str) -> str:
+    """AUD-SEC-999: từ `$`/glob không nháy (bash tách ra cờ, lệnh) của `gh` trước tên lệnh (lệnh khác `release`: cổng
+    BUDGET không bắt; tên động: AUD-SEC-587); cả lệnh nếu chưa rõ lệnh, `release` trần, `edit`; `create|new` trừ tài sản."""
+    for _, words in _simple_cmds(cmd) or []:
+        p = [_dequote(w) for w in words]
+        gh = p[:1] != [] and posixpath.basename(p[0]) == "gh"
+        path = [j + 1 for j in _gh_path(p[1:])] if gh else []
+        rel = [p[j] for j in path[:1]] == ["release"]
+        path, sub = (path, [p[j] for j in path][1:2]) if rel else (path[:1], [])
+        end = path[-1] if path else len(p)
+        hits = words[1:end] if gh and (rel or not _gate_bad_word(words)) else []
+        hits += words[end + 1 :] if rel and sub in ([], ["edit"]) else []
+        hits += _gh_create_hits(words, p, end + 1) if sub in (["create"], ["new"]) else []
+        for a in hits:
+            v = _CodeView(a)
+            if any(v.top[j] and v.kind[j] == "c" and c in "$*?[" for j, c in enumerate(a)):
+                return f"Lệnh bị khung chặn ({RELEASE_TAG_WHY}; cần nháy `{clean_text(a)[:80]}`): {cmd[:300]}"
+    return ""
+
+
+def _gh_create_hits(words: List[str], p: List[str], i: int) -> List[str]:
+    """Sau lệnh con (pflag): cờ, giá trị cờ, tag; chữ lạ trong cụm → mọi từ."""
+    tag, out = False, list[str]()
+    while i < len(p) and p[i] != "--":
+        e = _pflag_eats(p[i], (*GH_UPLOADS[("release", "new")], *GH_GLOBAL_VALUE_OPTS), frozenset("tnFR"))
+        if e is None:
+            return out + words[i:]
+        pos = p[i][:1] != "-" or p[i] == "-"
+        out += [] if pos and tag else words[i : i + 1 + e]
+        tag, i = tag or pos, i + 1 + e
+    return out + ([] if tag else words[i + 1 : i + 2])
 
 
 # AUD-SEC-623: `gh repo sync --force` gọi `PATCH …/git/refs/heads/<b>` `force:true` (gh 2.89 "Hard reset the branch").
@@ -12859,6 +13219,8 @@ def _gh_api_write_rule(args: List[str], root: str) -> Tuple[str, str]:
     còn lại luật merge REST."""
     if _gh_api_ref_force(args):
         return "deny", GH_API_FORCE_WHY
+    if _gh_release_tag_write(args):
+        return "deny", RELEASE_TAG_WHY
     if _gh_api_destroy(args):  # xoá ref `heads/main` giữ mã DESTROY (huỷ không đảo ngược)
         return "ask", DESTROY_ASK
     return ("deny", GH_API_MAIN_WHY) if _gh_api_main_write(args) else _gh_api_merge_rule(args, root)
@@ -12874,18 +13236,86 @@ GH_API_CONTENTS_RE = re.compile(rf"/?{GH_REPO_PATH}/contents(?:/.*)?")
 GH_API_MAIN_WHY = "push thẳng nhánh chính qua `gh api` REST — khung yêu cầu đi qua PR (AUD-SEC-544)"
 
 
+# F-144: tạo (`…/releases`) và sửa (`…/releases/<id>`) release — `generate-notes` chỉ sinh ghi chú, không tạo tag.
+GH_API_RELEASE_RE = re.compile(rf"/?{GH_REPO_PATH}/releases(?:/(?!generate-notes/?\Z)[^/]+)?/?")
+# Mutation tạo ref qua graphql; đích tag sau khi giải escape chuỗi GraphQL (`\/`, `\u0076`, `\u{76}`).
+GRAPHQL_CREATE_REF_RE = re.compile(r"\bcreateRef\b")
+GRAPHQL_TAG_RE = re.compile(r"(?:refs/+)?tags/+([^\s\"'\\,()}]*)")
+GRAPHQL_UNICODE_RE = re.compile(r"\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})")
+
+
+def _gh_release_tag_write(args: List[str]) -> bool:
+    """F-144: `gh api` ghi (đối số sau `api`) tạo/đổi tag phiên bản: release REST, ref REST `git/refs`, graphql
+    `createRef`. Mọi giá trị của một trường đều xét (gh gửi `-f` trước rồi `-F` — trường lặp thì không biết bản nào
+    thắng); giá trị không đọc được tính là tag phiên bản."""
+    pos = _positionals(args, GH_API_VALUE_FLAGS)
+    path = _api_path(pos[0]) if len(pos) == 1 else ""
+    if path.rstrip("/").rsplit("/", 1)[-1] == "graphql":
+        return _graphql_tag_create(args)
+    pairs = [f.partition("=") for f in _gh_api_field_values(args)]
+    if GH_API_RELEASE_RE.fullmatch(path):
+        return _gh_api_release_unsafe(args, pairs, pos[0], path)
+    if not GH_API_REF_WRITE_RE.fullmatch(path):
+        return False
+    ref = GH_API_REF_RE.fullmatch(path)
+    targets = [ref[1]] if ref else [v for k, _, v in pairs if _field_key(k) == "ref"]
+    tag = any(t.strip().startswith(("tags/", "refs/tags/")) and _release_tag_unsafe(t) for t in targets)
+    return tag or any(map(_tag_glob, [pos[0], *targets]))
+
+
+def _field_key(key: str) -> str:
+    """Khoá trường `gh api` như GitHub đọc: bỏ hậu tố mảng/đối tượng `[…]` và khoảng trắng (chặt)."""
+    return key.split("[", 1)[0].strip()
+
+
+def _gh_api_release_unsafe(args: List[str], pairs: List[Tuple[str, str, str]], endpoint: str, path: str) -> bool:
+    """Release REST: thân `--input` (không đọc được); `tag_name` (trường hay query của endpoint) là tag phiên bản/không
+    đọc được; sửa release `<id>` mà `draft` khác `-F draft=true` (phát hành bản nháp tạo tag của nó — tag không biết)."""
+    if any(a.startswith("--input") for a in args):
+        return True
+    query = urllib.parse.parse_qsl(endpoint.split("#", 1)[0].partition("?")[2], keep_blank_values=True)
+    fields = [(k, v) for k, _, v in pairs] + query
+    if any(_field_key(k) == "tag_name" and _release_tag_unsafe(v) for k, v in fields):
+        return True
+    typed_true = {f for f in _gh_api_field_values(args, "F") if f.partition("=")[2] == "true"}
+    drafts = [f"{k}={v}" for k, v in fields if _field_key(k) == "draft"]
+    edits = bool(re.search(r"/releases/[^/]+/?\Z", path))
+    return edits and any(d not in typed_true for d in drafts)
+
+
+def _graphql_tag_create(args: List[str]) -> bool:
+    """Graphql `createRef`: đích `refs/tags/<tag phiên bản>` (sau giải escape), hoặc query/biến không đọc được
+    (`_graphql_opaque`, biến `$`/`@`/`{…}`) — tên ref có thể là tag phiên bản."""
+    text = " ".join(args)
+    if not GRAPHQL_CREATE_REF_RE.search(text):
+        return False
+    variables = [v for k, _, v in (f.partition("=") for f in _gh_api_field_values(args)) if k != "query"]
+    if _graphql_opaque(args) or any("`" in v or _gh_branch_vague(v) for v in variables):
+        return True
+    plain = re.sub(r"\\(.)", r"\1", GRAPHQL_UNICODE_RE.sub(_graphql_char, text))
+    return any(_release_tag_unsafe(t) for t in GRAPHQL_TAG_RE.findall(plain))
+
+
+def _graphql_char(m: "re.Match[str]") -> str:
+    """Escape unicode của chuỗi GraphQL thành ký tự; mã ngoài Unicode giữ nguyên (GitHub từ chối query đó)."""
+    code = int(m[1] or m[2], 16)
+    return chr(code) if code <= sys.maxunicode else m[0]
+
+
 def _gh_api_main_write(args: List[str]) -> bool:
     """`gh api` (đối số sau `api`) ghi thẳng nhánh chính. AUD-SEC-806: tên nhánh guard không đọc chắc — `$`, `@tệp` (`-F`
     đọc tệp), `{…}` (gh thay `{branch}` bằng nhánh đang đứng) — tính là nhánh chính."""
     pos = _positionals(args, GH_API_VALUE_FLAGS)
     path = _api_path(pos[0]) if len(pos) == 1 else ""
-    fields = dict(f.partition("=")[::2] for f in _gh_api_field_values(args))
-    if GH_API_CONTENTS_RE.fullmatch(path):
-        branch = fields.get("branch")
-        return branch is None or branch.strip() in MCP_MAIN_BRANCHES or _gh_branch_vague(branch)
+    fields = [(k, v) for k, _, v in (f.partition("=") for f in _gh_api_field_values(args))]
+    if GH_API_CONTENTS_RE.fullmatch(path):  # AUD-SEC-997b: mọi giá trị trường lặp/mảng
+        branches = [v for k, v in fields if _field_key(k) == "branch"]
+        default = all(k != "branch" for k, _ in fields)
+        return default or any(b.strip() in MCP_MAIN_BRANCHES or _gh_branch_vague(b) for b in branches)
     ref = GH_API_REF_RE.fullmatch(path)
-    target = ref.group(1) if ref else fields.get("ref", "") if GH_API_REF_WRITE_RE.fullmatch(path) else ""
-    return target.removeprefix("refs/").removeprefix("heads/") in MAIN_BRANCHES or _gh_branch_vague(target)
+    refs = [v for k, v in fields if _field_key(k) == "ref"] if GH_API_REF_WRITE_RE.fullmatch(path) else []
+    targets = [ref.group(1)] if ref else refs
+    return any(t.removeprefix("refs/").removeprefix("heads/") in MAIN_BRANCHES or _gh_branch_vague(t) for t in targets)
 
 
 # AUD-SEC-831: gh thay `:owner`/`:repo`/`:branch` như `{owner}`/`{repo}`/`{branch}` (placeholderRE của `gh api`).
@@ -13209,21 +13639,6 @@ def _gh_api_destroy(args: List[str]) -> bool:
     exposes = any(v == "archived=true" or v.startswith(("private=", "visibility=", "default_branch=")) for v in fields)
     opaque = any(a.split("=", 1)[0] == "--input" for a in args)
     return method == "PATCH" and (exposes or opaque) and bool(GH_API_REPO_RE.fullmatch(path))
-
-
-def _pr_flag_merge_rule(args: List[str], rest: List[str], root: str) -> Tuple[str, str]:
-    """`gh pr <cờ…> merge …` (`gh pr -R o/r merge 7`, `gh -t x pr merge 7`; `rest` = mọi token tới tay `merge`, cả cờ
-    đứng trước nó — AUD-SEC-570): bật auto-merge → deny phẳng (ADR-0036 §3), `--admin`, subject tường minh → deny; còn
-    lại không tự merge — vẫn kiểm `hard`/review như merge thiếu ghim. Repo từ `-R`/`--repo` trước hoặc sau `merge`."""
-    if _gh_auto_flag(args):
-        return "deny", AUTO_MERGE_WHY
-    if _gh_admin_flag(args):
-        return "deny", ADMIN_MERGE_WHY
-    if _merge_subject_flag(rest):
-        return "deny", SQUASH_SUBJECT_WHY
-    repo = _flag_value(args, "-R") or _flag_value(args, "--repo") or next((a[2:] for a in args if a[:2] == "-R"), "")
-    selector = _positionals(rest, GH_MERGE_VALUE_FLAGS)
-    return _merge_ask(f"{EXTERNAL_ASK} — `gh pr <cờ> merge` không tự merge", selector, root, repo)
 
 
 def _gh_publish(args: List[str]) -> Tuple[str, str]:
@@ -14940,9 +15355,9 @@ def _pathspec_magic(spec: str) -> Optional[Tuple[bool, str, bool, bool]]:
 
 
 def _restore_covers(x: str, root: str) -> bool:
-    """Đường tuyệt đối `x` là tệp/thư mục hàng rào hay tổ tiên của tệp hàng rào ở gốc (kể cả tổ tiên của chính gốc)."""
+    """Đường tuyệt đối phủ hàng rào, gồm cả gốc và tổ tiên của gốc."""
     rel = _rel_dir(x, root)
-    if rel in ("", ".") or _is_fence(x, root):
+    if rel in ("", ".") or _fence_why(x, root):
         return True
     if rel.startswith("/"):  # `rel_path` trả đường tuyệt đối khi ra ngoài gốc
         return os.path.realpath(root).startswith(os.path.realpath(x).rstrip("/") + "/")
@@ -14950,8 +15365,8 @@ def _restore_covers(x: str, root: str) -> bool:
 
 
 def _restore_fence_files(root: str) -> List[str]:
-    """Tệp hàng rào đang có hiệu lực ở gốc (của host khác: chỉ khi tệp nối có thật — `_fence_entry_live`)."""
-    return [f for f in (*FENCE_FILES, ".claude/hooks/guard.py") if _fence_entry_live(f, root)]
+    live = [f for f in (*FENCE_FILES, ".claude/hooks/guard.py") if _fence_entry_live(f, root)]
+    return [*live, *_cli_cache_dirs(root)]
 
 
 def _restore_fence_names(root: str) -> List[str]:
@@ -14965,8 +15380,7 @@ def _restore_fence_names(root: str) -> List[str]:
 
 
 def _restore_glob_hit(x: str, root: str, icase: bool) -> bool:
-    """Pathspec có glob/`icase` (đường tuyệt đối) khớp tệp hàng rào hay thư mục tổ tiên của nó, hay là thư mục chứa
-    nó: `*` qua `/` như wildmatch của git không `:(glob)`; gốc hay ra ngoài gốc → coi là khớp."""
+    """Git pathspec glob/`icase` phủ hàng rào. `*` qua `/`, gốc và ngoài gốc đều tính là phủ."""
     rel = _rel_dir(x, root)
     if rel in ("", ".") or rel.startswith("/"):
         return True
@@ -14976,8 +15390,7 @@ def _restore_glob_hit(x: str, root: str, icase: bool) -> bool:
 
 
 def _restore_spec_hit(spec: str, root: str, base: Optional[str], icase_all: bool = False) -> str:
-    """'dyn' (đường không đọc chắc), 'fence' (phủ hàng rào) hay '' cho một pathspec của lệnh khôi phục từ nguồn khác;
-    magic dài không đóng → 'fence' (chiều chặt); `icase_all`: `--icase-pathspecs`/`GIT_ICASE_PATHSPECS`."""
+    """'dyn' khi đích mơ hồ, 'fence' khi phủ hàng rào hay magic chưa đóng, còn lại ''."""
     if spec == RESTORE_UNREAD or set(spec) & {"$", "`"}:
         return "dyn"
     magic = _pathspec_magic(spec)
@@ -14999,8 +15412,7 @@ def _restore_excluded(spec: str) -> bool:
 def _fence_restore_asks(
     n: List[str], argv: List[str], root: str, cwd: Optional[str], env: Optional[Dict[str, str]] = None
 ) -> List[str]:
-    """AUD-SEC-988: câu hỏi cho lệnh git đưa nội dung từ nguồn khác chỉ mục/HEAD vào đường phủ hàng rào. Pathspec loại
-    trừ (`:!x`) không bớt phạm vi (chiều chặt); chỉ có loại trừ = cả cây như git."""
+    """AUD-SEC-988: Git ghi từ nguồn khác HEAD/chỉ mục. Pathspec loại trừ không thu hẹp phạm vi."""
     if n[:1] != ["git"] or len(n) < 2 or n[1] not in RESTORE_SUBS:
         return []
     assigned = [*(a.split("=", 1)[0] for a in argv if "=" in a), *(env or {})]  # `GIT_DIR=x git …`, `export GIT_DIR=x`
@@ -15009,8 +15421,7 @@ def _fence_restore_asks(
     rev, specs = _restore_spec(n, other, base)
     icase = RESTORE_ICASE_FLAG in argv or RESTORE_ICASE_ENV in assigned
     live = [s for s in specs if not _restore_excluded(s)] or [":/"][: len(specs)]
-    # cây làm việc dời (`--work-tree`, `GIT_WORK_TREE`, `core.worktree`): pathspec tính từ thư mục guard không giải →
-    # mọi pathspec coi là phủ hàng rào (`git --work-tree=.claude checkout <rev> -- hooks/guard.py`)
+    # Cây làm việc dời: coi mọi pathspec là phủ hàng rào.
     moved = any(RESTORE_TREE_MOVED_RE.fullmatch(a) for a in [*argv, *assigned])
     hits = [(s, "fence" if moved else _restore_spec_hit(s, root, base, icase)) for s in live]
     what = f"git {n[1]} từ `{rev}`"
@@ -15022,9 +15433,7 @@ PYCACHE_ENV_RE = re.compile(r"PYTHONPYCACHEPREFIX=(.+)")
 
 
 def _checkout_index_targets(args: List[str]) -> List[str]:
-    """`git checkout-index [--prefix=P] [path…]` ghi `P` + đường dẫn trong chỉ mục (nối CHUỖI, không nối thư mục):
-    đích là P, từng P+path, và `.autopilot` khi P là tiền tố chữ của nó (`--prefix=.auto` + path `pilot/…`) — AUD-SEC-074
-    (`--prefix=.autopilot/…` từng ghi file vào vùng rào mà guard không thấy)."""
+    """AUD-SEC-074: nối chuỗi prefix và path, xét cả prefix chưa đủ tên `.autopilot`."""
     vals = _flag_values(args, ("--prefix",))
     prefix = vals[-1] if vals else ""
     pos = _positionals(args, ("--prefix",))
@@ -15042,9 +15451,7 @@ GIT_WRITERS: Dict[str, Callable[[List[str]], List[str]]] = {
 
 
 def _pycache_targets(n: List[str], argv: List[str]) -> List[str]:
-    """Thư mục bytecode mà Python sẽ ghi: `-X pycache_prefix=P`/`-Xpycache_prefix=P`, `PYTHONPYCACHEPREFIX=P` (gán đầu
-    lệnh, `env`, `export`) — AUD-SEC-074. Hook không còn nạp bytecode từ cache (review PR #182) nên đây chỉ là một
-    đường ghi file như mọi đường khác: prefix trỏ vào vùng rào (`.autopilot/`, hook, cổng) vẫn là ghi tay vào đó."""
+    """AUD-SEC-074: `-X pycache_prefix=P` và `PYTHONPYCACHEPREFIX=P` ghi bytecode dưới P."""
     out = [m.group(1) for t in argv if (m := PYCACHE_ENV_RE.fullmatch(t))]
     if n and INTERP_RE.fullmatch(n[0]):
         xs = [n[i + 1] for i, a in enumerate(n[:-1]) if a == "-X"] + [a[2:] for a in n if a.startswith("-X")]
@@ -15105,28 +15512,20 @@ def _commit_flag_args(args: List[str]) -> List[str]:
     return out
 
 
-# Hàng rào của harness (AUD-SEC-046): Bash ghi đè/xoá/dời = gỡ hàng rào mà không để lại diff đọc được → chặn. Sửa hook
-# bằng Edit/Write vẫn được (ADR-0018: sửa cấu hình hook cho chạy, nêu lý do); khôi phục bằng `git checkout -- <file>`.
-# AUD-SEC-987: `.codex/hooks.json` nối guard cho Codex CLI (ADR-0082) — gỡ nó là tắt hook như gỡ `.claude/settings.json`.
-# AUD-SEC-989: tệp nối guard `install.py --harness` cài cho host khác (ADR-0064 lát B) như `.codex/hooks.json`; Gemini
-# gộp hook vào `.gemini/settings.json` (cấu hình + hook trong một tệp, như `.claude/settings.json`). Thư mục: cha và ông
-# của tệp nối — trừ `.github` (workflow/ruleset dùng hằng ngày: chỉ rào `.github/hooks`). Tệp/thư mục của host khác chỉ
-# là hàng rào khi tệp nối CÓ THẬT lúc xét (`_fence_entry_live`): dự án không cài adapter đó không có gì để bảo vệ, không
-# bị chặn thêm; xoá tệp nối ở lệnh trước trong cùng lệnh ghép tự nó bị chặn. `.claude/*`, `.codex/hooks.json`: luôn rào.
+# ADR-0018/AUD-SEC-046/987/989: Bash giữ hàng rào Claude/Codex và các adapter đã cài. Edit/Write vẫn sửa được cấu hình.
 LEGACY_FENCE_FILES = (".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json")
 LEGACY_FENCE_PATTERNS = (".claude/hooks/*", *LEGACY_FENCE_FILES)
 LEGACY_FENCE_DIRS = frozenset({".claude", ".claude/hooks", ".codex"})
 ADAPTER_FENCE_FILES: Tuple[str, ...] = (".cursor/hooks.json", ".github/hooks/xt.json", ".grok/hooks/xt.json")
 ADAPTER_FENCE_FILES += (".opencode/plugins/xt.ts", ".gemini/settings.json")
-# thư mục rào của host khác → tệp nối nằm dưới nó
 ADAPTER_FENCE_DIRS: Dict[str, Tuple[str, ...]] = {
     d: tuple(f for f in ADAPTER_FENCE_FILES if f.startswith(d + "/"))
     for d in (".cursor", ".github/hooks", ".grok", ".grok/hooks", ".opencode", ".opencode/plugins", ".gemini")
 }
 FENCE_FILES = (*LEGACY_FENCE_FILES, *ADAPTER_FENCE_FILES)
-FENCE_PATTERNS = (".claude/hooks/*", *FENCE_FILES)
 FENCE_DIRS = {*LEGACY_FENCE_DIRS, *ADAPTER_FENCE_DIRS}
 FENCE_WHY = "ghi/xoá hàng rào qua Bash ({}) — tắt hook của khung; sửa bằng Edit/Write, khôi phục bằng git checkout"
+CLI_CACHE_WHY = "ghi/xoá bytecode của CLI ({}) — tắt hook của khung qua cache của mô-đun"
 
 
 PERM_CMDS = ("chmod", "chown", "chgrp", "chattr", "setfacl")
@@ -15148,8 +15547,7 @@ def _fence_entry_live(k: str, root: str) -> bool:
 
 
 def _fence_glob(target: str, root: str) -> bool:
-    """Glob (`.claude/*/guard.py`) shell nở ra file hàng rào — so theo đoạn như shell: `*` không qua `/`, không khớp
-    dotfile (T-3532). Mục của host khác chỉ tính khi tệp nối có thật (`rm -rf .github/*` ở dự án không cài Copilot)."""
+    """T-3532: glob shell theo đoạn, giữ quy tắc dotfile và chỉ tính adapter đang có hiệu lực."""
     pat = _rel_dir(target, root).split("/")
     if not set("".join(pat)) & set("*?["):
         return False
@@ -15165,6 +15563,37 @@ def _fence_glob(target: str, root: str) -> bool:
     )
 
 
+CLI_CACHE_SUFFIXES = ("__pycache__", "xt_app/__pycache__", "xt_checks/__pycache__")
+
+
+def _cli_cache_dirs(root: str) -> Tuple[str, ...]:
+    """AUD-HAR-573: dùng ưu tiên CLI của hook. Chỉ miễn scripts ứng dụng khi xác nhận CLI đã cài tại chỗ."""
+    if not root:
+        return ()
+    base = os.path.realpath(root)
+    installed = os.path.join(base, ".xtemplates/scripts/xt.py")
+    local = os.path.isfile(installed) and os.path.realpath(installed) == installed
+    frame = os.path.lexists(os.path.join(base, "framework/00-method/README.md"))
+    prefixes = (".xtemplates/scripts",) if local and not frame else (".xtemplates/scripts", "scripts")
+    return tuple(f"{p}/{s}" for p in prefixes for s in CLI_CACHE_SUFFIXES)
+
+
+def _cli_cache_candidates(root: str) -> Tuple[List[str], Set[str]]:
+    listings = {d: _outside_names(os.path.join(root, d)) for d in _cli_cache_dirs(root)}
+    paths = [*listings, *(f"{d}/{f}" for d, names in listings.items() for f in names or [])]
+    return paths, {d for d, names in listings.items() if names is None}
+
+
+def _cli_cache_fence(target: str, rel: str, root: str, parents: bool = False) -> bool:
+    mentions_cache = "__pycache__" in target or "__pycache__" in rel or GLOB_RE.search(rel)
+    if not root or not target or not (parents or mentions_cache):
+        return False
+    literal = posixpath.relpath(os.path.join(root, target), root)
+    paths = [p.split("/") for p in (literal, rel)]
+    caches = [d.split("/") for d in _cli_cache_dirs(root)]
+    return any((parents or len(p) >= len(d)) and all(map(fnmatch.fnmatchcase, d, p)) for d in caches for p in paths)
+
+
 def _is_fence(target: str, root: str) -> bool:
     if not target or _norm_path(target).startswith("/dev/"):  # `/dev/../<gốc>/…` không phải thiết bị (AUD-SEC-511)
         return False
@@ -15176,6 +15605,12 @@ def _is_fence(target: str, root: str) -> bool:
     return _match_any(rel, ADAPTER_FENCE_FILES) and _adapter_live(rel, root) or _fence_glob(target, root)
 
 
+def _fence_why(target: str, root: str, label: str = "") -> str:
+    if _is_fence(target, root):
+        return FENCE_WHY.format(label or target)
+    return CLI_CACHE_WHY.format(label or target) if _cli_cache_fence(target, _rel_dir(target, root), root) else ""
+
+
 def _at(target: str, cwd: Optional[str]) -> str:
     """Đích ghi tương đối tính từ thư mục lệnh đang đứng (`cd .claude/hooks && echo x > guard.py`)."""
     if not cwd or not target or target.startswith(("/", "~", "$")):
@@ -15183,7 +15618,9 @@ def _at(target: str, cwd: Optional[str]) -> str:
     return posixpath.normpath(posixpath.join(cwd, target))
 
 
-EVIDENCE_WHY = "ghi/xoá tay bằng chứng autopilot qua Bash ({}) — chỉ `xt.py loop …` được ghi (P1)"
+EVIDENCE_WHY = (
+    "ghi/xoá tay bằng chứng autopilot qua Bash ({}) — dùng lệnh `xt.py loop`, `stage` hoặc `deploy` tương ứng (P1)"
+)
 
 
 # `~+` là `$PWD` với bash (tilde expansion — AUD-SEC-097); `~-` là `$OLDPWD`: thư mục trước đó, guard không biết (D-106)
@@ -15199,9 +15636,7 @@ def _resolve_target(t: str, root: str, cwd: Optional[str]) -> str:
     return _at(t, cwd)
 
 
-# D-106: thư mục đang đứng không biết (`cd "$X"`, `cd -`, `pushd +1`, `popd`, CDPATH) → đích tương đối thử ở gốc và
-# mọi thư mục canh. Ở thư mục canh chỉ tính khi file đã có hoặc tên là tên được canh ở đó — `cd "$X" && echo > a.txt`
-# không bị chặn chỉ vì `.claude/hooks/a.txt` khớp mẫu `.claude/hooks/*`.
+# D-106: cwd mơ hồ thì thử ở gốc và trong thư mục canh khi tên có thật hoặc nằm trong tập tên rào.
 GIT_HOOK_NAMES = frozenset(
     "applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit "
     "pre-rebase post-checkout post-merge pre-push pre-receive update proc-receive post-receive post-update "
@@ -15218,15 +15653,14 @@ UNKNOWN_CWD_DIRS: Tuple[Tuple[str, FrozenSet[str]], ...] = (
     (".autopilot", frozenset(EVIDENCE_NAMES)),
     (".git", frozenset({"config", "hooks"})),
     (".git/hooks", GIT_HOOK_NAMES),
-    ("docs", frozenset({"autopilot"})),  # sổ giai đoạn `STAGE_LEDGER` (AUD-SEC-512)
-    ("docs/autopilot", frozenset({posixpath.basename(STAGE_LEDGER)})),
+    ("docs", frozenset(parts[1] for parts in LEDGER_COMPONENTS)),
+    *((posixpath.dirname(path), frozenset({posixpath.basename(path)})) for path in EVIDENCE_LEDGERS),
 )
 UP_LEAD_RE = re.compile(r"^(?:\.\.(?:/|$))+")  # `..` đầu đường đã chuẩn hoá
 
 
 def _where(t: str, root: str, cwd: Optional[str]) -> List[str]:
-    """Các đích có thể của `t`: thư mục biết → một đích (`_resolve_target`); không biết (None) → gốc dự án cộng thư mục
-    canh nào có file đó hoặc tên được canh (D-106). `~-/x`, `$OLDPWD/x` = `x` ở thư mục không biết (AUD-SEC-097)."""
+    """Các đích có thể của t. `~-`/`$OLDPWD` dùng cwd mơ hồ (AUD-SEC-097)."""
     old = OLDPWD_REF_RE.match(t)
     if old:
         return _where(t[old.end() :].lstrip("/") or ".", root, None)
@@ -15243,11 +15677,9 @@ def _where(t: str, root: str, cwd: Optional[str]) -> List[str]:
     return _unknown_where(t, root)
 
 
-# AUD-SEC-521: fd mở trên THƯ MỤC (`exec 3< d`, `{fd}< d`, `< d`) — `/dev/fd/3/f` là `d/f` (kernel theo liên kết của fd
-# rồi đi tiếp). Tiền tố fd giải theo chữ như AUD-SEC-511 (`/dev/./fd/3`, `//dev/fd/3`, `/dev/../dev/fd/3`).
+# AUD-SEC-521: fd mở trên thư mục, `/dev/fd/3/f` có thể là `d/f`. Chuẩn hoá tiền tố fd theo chữ (AUD-SEC-511).
 FD_DIR_RE = re.compile(r"/dev/(?:fd/\d+|std(?:in|out|err))|/proc/[^/]+/fd/\d+")
-# Đích của `<` (không `<<`, `<<<`, `<>`, `<&`, `<(`) trong chữ lệnh, kể cả lệnh lồng: nguyên văn, có nháy hay không;
-# không phân theo số fd (`4<&3` sao chép, `{fd}<` không biết số) — mọi thư mục mở là ứng viên cho mọi `/dev/fd/N/…`.
+# Đích nguyên văn của `<`, kể cả lệnh lồng. Mọi thư mục mở đều là ứng viên vì fd có thể được sao chép.
 FD_OPEN_RE = re.compile(r"(?<!<)<(?![<>&(])[ \t]*(?:'([^']*)'|\"([^\"$`\\]*)\"|([^\s;&|()<>`$'\"\\]+))")
 FD_DIRS: contextvars.ContextVar[Tuple[str, ...]] = contextvars.ContextVar("FD_DIRS", default=())
 
@@ -15274,8 +15706,7 @@ def _fd_dir_tail(path: str) -> Optional[str]:
 
 
 def _subst_tail(t: str) -> Optional[str]:
-    """Phần sau các thay lệnh `$(…)`/`` `…` `` đứng đầu đích `t` (không số học `$((`); không mở đầu bằng thay lệnh hay
-    thay lệnh không đóng → None. Guard không biết chữ thay lệnh in ra: rỗng thì đích là đuôi (AUD-SEC-612)."""
+    """Đuôi sau các thay lệnh đã đóng đứng đầu t (AUD-SEC-612)."""
     i = 0
     while t.startswith(("$(", "`"), i) and not t.startswith("$((", i):
         end = t.find("`", i + 1) + 1 if t[i] == "`" else _raw_group_end(t, i + 2, "(")
@@ -15286,9 +15717,7 @@ def _subst_tail(t: str) -> Optional[str]:
 
 
 def _fd_where(t: str, root: str, cwd: Optional[str]) -> List[str]:
-    """`t` dưới thư mục mở trên fd (AUD-SEC-521): đuôi ở thư mục không biết (D-106), ở mọi thư mục mở bằng `<` trong
-    lệnh (`FD_DIRS`), và — khi đuôi leo bằng `..` — ở gốc hệ thống; `t` khác giữ nguyên. Thư mục mở chỉ ghép một tầng
-    (`exec 3< /dev/fd/3` không lặp vô hạn)."""
+    """AUD-SEC-521: đuôi dưới fd thử ở cwd mơ hồ, mỗi thư mục mở bằng `<` và `/` khi leo bằng `..`."""
     tail = _fd_dir_tail(t)
     if tail is None:
         return [t]
@@ -15313,6 +15742,9 @@ def _unknown_where(t: str, root: str) -> List[str]:
             p = posixpath.normpath(posixpath.join(root, d, x))
             if os.path.lexists(p) or x.split("/", 1)[0] in names:
                 out.append(p)
+        if "__pycache__" in x or x.endswith(".pyc") or GLOB_RE.search(x):
+            for d in _cli_cache_dirs(root):
+                out.append(posixpath.join(root, posixpath.dirname(d) if "__pycache__" in x else d, x))
     return out
 
 
@@ -15330,7 +15762,7 @@ def _perm_asks(n: List[str], argv: List[str], root: str, cwd: Optional[str]) -> 
     """Đổi quyền git hook/hàng rào (`chmod 000 guard.py` → hook fail-open); đích từ xargs/file → chặn."""
     pos = _positionals(n[1:], PERM_VALUE_FLAGS if n[0] in PERM_CMDS[3:] else ())  # chmod: `-x` là mode
     asks = [GIT_HOOK_WHY.format(t) for t in pos if any(_git_hook_target(x, root) for x in _where(t, root, cwd))]
-    asks += [FENCE_WHY.format(t) for t in pos if any(_is_fence(x, root) for x in _where(t, root, cwd))]
+    asks += [why for t in pos if (why := next((w for x in _where(t, root, cwd) if (w := _fence_why(x, root, t))), ""))]
     hidden = _xargs_wrapped(argv) or any(a.split("=")[0] == "--restore" for a in n)
     return asks + ([PERM_NO_TARGET_WHY] if hidden else [])
 
@@ -15362,7 +15794,7 @@ def _write_asks(
     targets += _glob_targets(targets, root, cwd)  # T-3954 C2
     found = [x for t in find_evidence for x in _where(t, root, cwd) if t not in targets]
     asks += [EVIDENCE_WHY.format(t) for t in found if _target_kind(t, root) == "evidence"]
-    asks += [FENCE_WHY.format(t) for t in found if _is_fence(t, root)]
+    asks += [why for t in found if (why := _fence_why(t, root))]
     # AUD-SEC-424: ghi THÔ `>> ~/.gitconfig` (`git config -f ~/.gitconfig <khoá>` do luật khoá của git config xét)
     # review #431: cả đích đã giải theo thư mục đang đứng (`cd /etc && >> gitconfig`), như vòng `.git/config` dưới đây
     # AUD-SEC-435: cả realpath của đích (symlink tên trung tính `lnk` -> `~/.gitconfig` có sẵn lúc kiểm)
@@ -15386,10 +15818,32 @@ def _write_asks(
     keyed = (
         set(_where(cfg, root, cwd)) if cfg and cfg not in write_targets(n, argv) and not _git_config_edit(n) else set()
     )
+    asks += _target_asks(targets, root, cwd, keyed)
+    asks += _cli_cache_tree_asks(n, argv, root, cwd)
+    restored = [(t, _target_kind(x, root)) for t in _git_file_targets(n) for x in _where(t, root, cwd)]
+    asks += [
+        f"ghi file bí mật qua Bash (git lấy từ commit khác): {t}"
+        for t, k in restored
+        if k == "secret" and not build_local_secret(t, root, cwd)
+    ]
+    asks += _ledger_asks(n, argv, root, cwd) + _go_sign_asks(n, argv, targets, root, cwd)
+    asks += _prod_decided_asks(n, argv, targets, root, cwd)  # AUD-SEC-804
+    asks += [a for a in _fence_argv_asks(n, argv, root, cwd) if a not in asks]  # T-3951 A9
+    asks += _fence_restore_asks(n, argv, root, cwd, env)  # AUD-SEC-988
+    asks += _home_dotfile_asks(n, argv, targets, root, cwd)  # T-3951 A11
+    asks += [a for a in _extract_asks(n, argv, root, cwd) if a not in asks]  # AUD-SEC-990/992
+    return asks + [EVIDENCE_WHY.format(f"git {n[1]} {t}") for t, k in restored if k == "evidence"]
+
+
+def _target_asks(targets: List[str], root: str, cwd: Optional[str], keyed: Set[str]) -> List[str]:
+    """Câu hỏi theo nhóm của từng đích ghi (đã giải theo thư mục — `_where`): hàng rào, hook/cấu hình git, bí mật,
+    cổng/migration, bằng chứng, năng lực, test đã có. `keyed`: tệp của `git config --file` mà luật khoá xét."""
+    asks: List[str] = []
     for target in (x for t in targets for x in _where(t, root, cwd)):
+        _tick()
         kind = _target_kind(target, root)
-        if _is_fence(target, root):
-            asks.append(FENCE_WHY.format(target))
+        if fence := _fence_why(target, root):
+            asks.append(fence)
         elif target and (_git_hook_target(target, root, target in keyed) or _git_written(target, keyed, root, cwd)):
             asks.append(GIT_HOOK_WHY.format(target))
         elif kind == "secret":
@@ -15402,18 +15856,7 @@ def _write_asks(
             asks.append(CAPABILITY_WHY.format(f"ghi {target} qua Bash"))
         elif _existing_test(target, root):
             asks.append(f"sửa/xoá test ĐÃ CÓ qua Bash ({target}) — làm yếu test là nới cổng (LOOP-CI-001)")
-    restored = [(t, _target_kind(x, root)) for t in _git_file_targets(n) for x in _where(t, root, cwd)]
-    asks += [
-        f"ghi file bí mật qua Bash (git lấy từ commit khác): {t}"
-        for t, k in restored
-        if k == "secret" and not build_local_secret(t, root, cwd)
-    ]
-    asks += _ledger_asks(n, argv, root, cwd) + _go_sign_asks(n, argv, targets, root, cwd)
-    asks += _prod_decided_asks(n, argv, targets, root, cwd)  # AUD-SEC-804
-    asks += [a for a in _fence_argv_asks(n, argv, root, cwd) if a not in asks]  # T-3951 A9
-    asks += _fence_restore_asks(n, argv, root, cwd, env)  # AUD-SEC-988
-    asks += _home_dotfile_asks(n, argv, targets, root, cwd)  # T-3951 A11
-    return asks + [EVIDENCE_WHY.format(f"git {n[1]} {t}") for t, k in restored if k == "evidence"]
+    return asks
 
 
 def _go_glob_hit(x: str, match: Callable[[str], bool] = _is_go_no_go) -> bool:
@@ -15645,7 +16088,8 @@ FENCE_PATH_RE = re.compile(r"[\w.@%+~/\[\]?!-]*[./][\w.@%+~/\[\]?!-]*")
 FENCE_INTERP_WRITE_RE = re.compile(
     r"open\s*\(|\.write|write_(?:text|bytes)|unlink\s*[($]|os\.remove|shutil\.|rename\s*\(|truncate\s*\(|sysopen|\bfs\."
 )
-# bộ lưu trữ: đích tạo/giải đã mô hình (`write_targets`, `_extract_here`); đối số còn lại chỉ đọc trừ cờ xoá nguồn
+# bộ lưu trữ: đích tạo/giải đã mô hình (`write_targets`, `_extract_here`, thành viên giải nén `_extract_asks`);
+# đối số còn lại chỉ đọc trừ cờ xoá nguồn
 FENCE_ARCHIVERS = frozenset("tar bsdtar gtar cpio pax ar jar zip unzip 7z 7za 7zr".split())
 FENCE_ARCHIVE_DEL_RE = re.compile(r"--remove-f\w*|-m|--move|-sdel")
 
@@ -15691,13 +16135,281 @@ def _fence_argv_asks(n: List[str], argv: List[str], root: str, cwd: Optional[str
         if not FENCE_PATH_RE.fullmatch(p) or p[:1] == "-" or not p.strip("./"):
             continue
         for x in [*_where(p, root, cwd), *_real_targets(p, root, cwd), *_glob_targets([p], root, cwd)]:
-            if _is_fence(x, root):
-                out.append(FENCE_WHY.format(x))
+            if fence := _fence_why(x, root):
+                out.append(fence)
             elif _git_written(x, set(), root, cwd):
                 out.append(GIT_HOOK_WHY.format(x))
             elif _target_kind(x, root) == "evidence":
                 out.append(EVIDENCE_WHY.format(x))
     return list(dict.fromkeys(out))
+
+
+# AUD-SEC-990/992: xét từng đích của thành viên archive được nêu. Glob qua `/` và dotfile, không phân hoa thường.
+# Tên từ tệp/ống, tên hoàn toàn động và cả gói không đọc nội dung. Loại trừ không thu hẹp phạm vi xét.
+FENCE_EXTRACT_TAG = "(AUD-SEC-990)"
+EXTRACT_DYN_RE = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\$\w+")
+SEVEN_ZIP_INCLUDE_RE = re.compile(r"-i(?:r[-0]?)?!(.+)", re.I)  # `-i!mẫu`, `-ir!mẫu` (7-Zip cmdline/switches/include)
+SEVEN_ZIP_RECURSE_RE = re.compile(r"-r0?", re.I)  # `-r`: mẫu tên khớp ở mọi thư mục con (`-r-` tắt)
+UNZIP_VALUE_CHARS = "dPOI"  # chữ cờ của UnZip 6.00 ăn giá trị (phần còn lại của cụm, không thì token kế)
+# thành viên của tar: toán hạng, `--include=` (bsdtar), `--add-file=` (GNU tar: tên bắt đầu bằng `-`)
+TAR_MEMBER_KEYS = frozenset({"", "include", "add-file"})
+STDIN_LISTS = frozenset({"-", "/dev/stdin"})  # `-T -`: danh sách tên đọc từ stdin (here-string `<<<` đọc được)
+# cách đặt tên đích: bỏ tiền tố (`--strip-components`), chỉ tên cuối (`7z e`), khớp ở mọi thư mục (`tar --no-anchored`,
+# `7z -r`), tên viết lại bằng mẫu (`pax -s`; `tar --transform`, `bsdtar -s`: luật sổ `_merge_renamed` đã chặn ở nền)
+X_STRIP, X_FLAT, X_ANYDIR, X_RENAMED = "strip", "flat", "anydir", "renamed"
+ExtractPairs = List[Tuple[str, str]]  # (thư mục giải nén, thành viên)
+
+
+def _unzip_members(args: List[str]) -> List[str]:
+    """Mẫu thành viên của `unzip [-cờ] zip [mẫu…] [-x loại…] [-d D]`: sau tên zip, trước `-x`; bỏ `-d D`/`-dD`."""
+    out: List[str] = []
+    i, seen, excl = 0, False, False
+    while i < len(args):
+        a, i = args[i], i + 1
+        if a[:1] != "-" or a == "-" or seen and a[:2] not in ("-d", "-x"):
+            out += [a] if seen and not excl else []
+            seen = True
+            continue
+        excl = excl or seen and a == "-x"
+        k = next((p for p, c in enumerate(a[1:], 1) if c in UNZIP_VALUE_CHARS), 0)
+        i += 1 if k == len(a) - 1 else 0
+    return out
+
+
+def _herestring_words(n: List[str]) -> List[str]:
+    """Từ của here-string `<<< chữ` và thân heredoc có nháy (`<<'E'`, `HereWord`) trong argv — danh sách tên `-T -`
+    đọc được; heredoc không nháy: `_heredoc_list_asks`."""
+    texts = [n[k + 1] for k, t in enumerate(n[:-1]) if t == "<<<"]
+    texts += [w.body for k, t in enumerate(n[:-1]) if t in ("<<", "<<-") and isinstance(w := n[k + 1], HereWord)]
+    return [w for x in texts for w in x.split()]
+
+
+def _heredoc_list_asks(cmd: str, root: str, cwd: Optional[str]) -> List[str]:
+    """Review lượt 2 🟢-1: `tar -x -T - <<E` với thân heredoc không mở rộng (`$`/backtick — không đọc chắc → ranh giới)
+    đọc như here-string: lệnh tar quét lại với `<<< thân`."""
+    if "<<" not in cmd or "-T" not in cmd and "files-from" not in cmd:
+        return []
+    here = None if CD_ONLY_RE.search(cmd) else cwd
+    out: List[str] = []
+    for c in _reuse_cmds(cmd, 0):
+        argv = [*_no_redirects(c.argv), "<<<", "\n".join(c.bodies)]
+        if c.bodies and normalize(argv)[:1] and normalize(argv)[0] in TAR_NAMES and not set(argv[-1]) & {"$", "`"}:
+            out += _extract_asks(normalize(argv), argv, root, here)
+    return out
+
+
+def _tar_pairs(raw: List[str], args: List[str]) -> Tuple[ExtractPairs, Set[str]]:
+    """(cặp thư mục–thành viên, cách đặt tên) của `tar` giải nén: thư mục của thành viên là thư mục `-C` cộng dồn ở VỊ
+    TRÍ của nó (GNU tar), cả thư mục cuối (bsdtar: `-C` áp cho cả lần giải) và `--one-top-level` — tuyến tính theo số
+    token, không tích chéo (review AUD-SEC-990 🟠). `-T -` với here-string: tên đọc được là thành viên."""
+    items = _tar_opts(args)
+    keys = _opt_keys(items)
+    cur, pos = ".", cast(ExtractPairs, [])
+    for k, v in items:
+        if k in ("C", "directory") and v:
+            cur = posixpath.join(cur, v)
+        elif k in TAR_MEMBER_KEYS and v is not None:
+            pos.append((cur, v))
+    piped = set(_opt_vals(items, "T", "files-from")) & STDIN_LISTS
+    pos += [(cur, w) for w in _herestring_words(raw)] if piped else []
+    tops = [posixpath.join(cur, t) for t in _tar_tops(items)]
+    pairs = pos + [(d, m) for d in [cur, *tops] for _, m in pos]
+    mode = {X_STRIP} if "strip-components" in keys else set()
+    return list(dict.fromkeys(pairs)), mode | ({X_ANYDIR} if "no-anchored" in keys else set())
+
+
+def _seven_zip_members(args: List[str]) -> Tuple[List[str], Set[str]]:
+    pos = _positionals(args)
+    inc = [m.group(1) for a in args if (m := SEVEN_ZIP_INCLUDE_RE.fullmatch(a))]
+    mode = (
+        {X_FLAT} if pos[0].lower() == "e" else {X_ANYDIR} if any(map(SEVEN_ZIP_RECURSE_RE.fullmatch, args)) else set()
+    )
+    return pos[2:] + inc, mode
+
+
+def _extract_members(n: List[str]) -> Tuple[List[str], Set[str]]:
+    """(thành viên/mẫu nêu trên dòng lệnh, cách đặt tên đích) của lệnh giải nén khác tar."""
+    name, args = n[0], n[1:]
+    if name == "unzip":
+        return _unzip_members(args), set()
+    if name in SEVEN_ZIP:
+        return _seven_zip_members(args)
+    if name == "pax":
+        flags, pos, vals = _parse_opts(args, PAX_SHORT_VALUE, ())
+        return (pos[:-1] if "-w" in flags else pos), {X_RENAMED} if any(k == "-s" for k, _ in vals) else set()
+    if name == "ar":
+        return _ar_parse(args)[1][1:], set()
+    if name == "jar":
+        return _operands(_jar_opts(args)), set()
+    items = _getopt(args, CPIO_OPTS) if name == "cpio" else []
+    passing = bool(_opt_keys(items) & {"p", "pass-through"})  # `cpio -p D`: toán hạng là thư mục đích, không là mẫu
+    return ([] if passing else _operands(items)), set()
+
+
+def _extract_pairs(n: List[str]) -> Tuple[ExtractPairs, Set[str]]:
+    """(cặp thư mục giải nén–thành viên nêu trên dòng lệnh, cách đặt tên) của lệnh giải nén; đích chuyển hướng
+    (`cpio -i < a.cpio`) không là thành viên."""
+    dirs = _extract_here(n) if n else []
+    if not dirs:
+        return [], set()
+    args = _no_redirects(n)
+    if n[0] in TAR_NAMES:
+        return _tar_pairs(n, args[1:])
+    members, mode = _extract_members(args)
+    return [(d, m) for d in dirs for m in members], mode
+
+
+def _extract_names(member: str, mode: Set[str]) -> List[str]:
+    """Đường (tương đối với thư mục giải nén, có thể là mẫu) mà thành viên ghi: phần động (`$X`, `$(…)`) thành `*`;
+    bỏ tiền tố → mọi đuôi theo đoạn (số đoạn bỏ có thể lệch vì `./` — chiều chặt); chỉ tên cuối; khớp ở mọi thư mục →
+    thêm `*/<tên>`. Tên "cả gói" (`_whole_prefix`: `--strip-components=1 'x/*'` còn `*`) bỏ — như không nêu thành viên."""
+    pat = EXTRACT_DYN_RE.sub("*", member)
+    if X_FLAT in mode:
+        return [posixpath.basename(pat.rstrip("/"))]
+    parts = pat.strip("/").split("/") if X_STRIP in mode else [pat]
+    names = [x for x in ("/".join(parts[k:]) for k in range(len(parts))) if _whole_prefix(x) != "."]
+    return names + ["*/" + x.lstrip("/") for x in names] if X_ANYDIR in mode else names
+
+
+def _whole_prefix(pat: str) -> Optional[str]:
+    """Thành viên "cả gói" — sau các đoạn `..` đầu, mọi đoạn là `*`/`**` (bỏ `.`/rỗng): `.`, `./`, `''`, `/`, `*`,
+    `./*`, `**`, `*/*`, `**/*`, thành viên hoàn toàn động (`"$M"` → `*`), `../*`, `..`. Tương đương nội dung với giải nén
+    không nêu thành viên vào `<thư mục>/<các ..>` (ranh giới A — guard không biết nội dung gói): trả phần `..` (`.` khi
+    không có); mẫu có phần chữ (`.cl*`, `.*`, `*settings.json`, `../.claude/*`) → None."""
+    parts = [s for s in posixpath.normpath(pat).split("/") if s not in ("", ".")]
+    k = len(list(itertools.takewhile(lambda s: s == "..", parts)))
+    return "/".join(parts[:k]) or "." if all(s in ("*", "**") for s in parts[k:]) else None
+
+
+def _extract_covers(p: str, root: str, names: List[str]) -> bool:
+    """Đường/mẫu tuyệt đối `p` mà giải nén ghi phủ hàng rào: `_is_fence`, hay khớp (fnmatch, không phân hoa thường)/là
+    tổ tiên của một mục trong `names` (tệp hàng rào, tổ tiên của chúng, gốc và tổ tiên của gốc)."""
+    if _fence_why(p, root):
+        return True
+    pat = p.casefold()
+    return any(fnmatch.fnmatchcase(x, pat) or x.startswith(pat.rstrip("/") + "/") for x in names)
+
+
+def _fence_extract_hit(pairs: ExtractPairs, mode: Set[str], root: str, cwd: Optional[str]) -> str:
+    """Thành viên đầu tiên phủ hàng rào. Thư mục giải nén động có thể là gốc."""
+    names = [posixpath.join(root, f).casefold() for f in _restore_fence_names(root)]
+    names += [(root.rsplit("/", k)[0] or "/").casefold() for k in range(root.count("/") + 1)]
+    bases: Dict[str, List[str]] = {}
+    named: Dict[str, List[str]] = {}
+    for d, m in pairs:
+        _tick()
+        if d not in bases:
+            bases[d] = [posixpath.join(root, b) for b in _where(d, root, cwd)] + ([root] if set(d) & {"$", "`"} else [])
+        if m not in named:
+            named[m] = _extract_names(m, mode)
+        ps = [posixpath.normpath(posixpath.join(b, c.lstrip("/"))) for c in named[m] for b in bases[d]]
+        ps += [posixpath.normpath(m)] if m.startswith("/") else []  # `tar -P`, cpio giữ đường tuyệt đối
+        if any(_extract_covers(p, root, names) for p in ps):
+            return m
+    return ""
+
+
+def _extract_targets(pairs: ExtractPairs, mode: Set[str]) -> List[str]:
+    """Đích ghi (tương đối với thư mục đang đứng) của các thành viên — như đích của `cp x <đích>`."""
+    out = [posixpath.join(d, c) for d, m in pairs for c in _extract_names(m, mode)]
+    return list(dict.fromkeys(out + [m for _, m in pairs if m.startswith("/")]))
+
+
+def _extract_asks(n: List[str], argv: List[str], root: str, cwd: Optional[str]) -> List[str]:
+    """AUD-SEC-990/992: xét đích ghi và hàng rào. `FENCE_EXTRACT_TAG` giữ BUDGET ở strict."""
+    pairs, mode = _extract_pairs(n)
+    if X_RENAMED in mode:
+        return [FENCE_WHY.format(f"giải nén `{n[0]}` đổi tên thành viên bằng mẫu {FENCE_EXTRACT_TAG}")]
+    # cả gói: như không nêu thành viên vào `<thư mục>/<các ..>` — thư mục đó xét như `-C` của nền (review lượt 2 🟢-3)
+    wholes = [(d, m, _whole_prefix(EXTRACT_DYN_RE.sub("*", m))) for d, m in pairs]
+    pairs = [(d, m) for d, m, p in wholes if p is None]
+    moved = [posixpath.join(d, p) for d, _, p in wholes if p not in (None, ".")]
+    if not pairs and not moved:
+        return []
+    targets = _extract_targets(pairs, mode)
+    asks = _target_asks(moved + targets + _glob_targets(targets, root, cwd), root, cwd, set())
+    asks += [GIT_HOOK_WHY.format(x) for t in targets for x in [t, *_where(t, root, cwd)] if _global_git_config(x)]
+    asks += _home_dotfile_asks(n, argv, targets, root, cwd)
+    hit = _fence_extract_hit(pairs, mode, root, cwd)
+    asks += [FENCE_WHY.format(f"giải nén `{hit}` {FENCE_EXTRACT_TAG}")] if hit else []
+    return [a if FENCE_EXTRACT_TAG in a else f"{a} {FENCE_EXTRACT_TAG}" for a in dict.fromkeys(asks)]
+
+
+# `git archive` (git-archive(1)): tuỳ chọn ăn giá trị ở token kế; `-o`/`--output` ghi tệp, không ra stdout
+GIT_ARCHIVE_VALUE = ("--format", "--prefix", "-o", "--output", "--remote", "--exec", "--add-file", "--mtime")
+GIT_ARCHIVE_FILE_RE = re.compile(r"-o.*|--output(?:=.*)?|--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?(?:=.*)?")
+
+
+def _archive_pipe_asks(tokens: List[str], root: str, cwd: Optional[str]) -> List[str]:
+    """AUD-SEC-990 (review 🟢-5): trong MỘT ống, `git archive <rev> <pathspec phủ hàng rào>` ra stdout rồi lệnh giải nén
+    ở vế sau (cả trong `( … )`, `{ …; }`, `sh -c '…'`, `eval` — review lượt 2 🟠) ghi vào thư mục phủ gốc hay thư mục
+    không biết (`-C "$D"`, `cd "$X"`) — `git archive HEAD~3 .claude | (cd /gốc && tar xf -)` = `git checkout HEAD~3 --
+    .claude` (AUD-SEC-988) → như ghi hàng rào. Không pathspec hay pathspec cả cây (ranh giới A), `-o f.tar` (ghi tệp),
+    giải vào thư mục khác chắc chắn: giữ nền. `--prefix`/`--strip-components` không xét (chiều chặt)."""
+    out: List[str] = []
+    start = 0
+    for end in [k for k, t in enumerate(tokens) if _is_punct(t) and not _is_redirect(t)] + [len(tokens)]:
+        n, start, at = normalize(tokens[start:end]), end + 1, start
+        if n[:1] != ["git"] or "archive" not in n or end == len(tokens) or tokens[end] not in ("|", "|&"):
+            continue
+        here = None if any(CD_ONLY_RE.fullmatch(t) for t in tokens[:at]) else cwd  # `cd` trước ống: không biết (D-106)
+        hits = _archive_hits(n[n.index("archive") + 1 :], root, here)
+        if hits and _pipe_unpacks_root(_pipe_rest_words(tokens, end + 1), root, here):
+            out.append(FENCE_WHY.format(f"git archive … {hits[0]} | giải nén {FENCE_EXTRACT_TAG}"))
+    return out
+
+
+def _archive_hits(args: List[str], root: str, cwd: Optional[str]) -> List[str]:
+    """Pathspec của `git archive` ra stdout (không `-o`) phủ hàng rào; pathspec cả cây (`.`, `*`, `:/` tại gốc) như
+    không pathspec (ranh giới A — review lượt 2 🟢-3)."""
+    if any(map(GIT_ARCHIVE_FILE_RE.fullmatch, args)):
+        return []
+    specs = _positionals(args, GIT_ARCHIVE_VALUE)[1:]
+    return [s for s in specs if not _archive_whole(s, root, cwd) and _restore_spec_hit(s, root, cwd) == "fence"]
+
+
+def _archive_whole(spec: str, root: str, cwd: Optional[str]) -> bool:
+    magic = _pathspec_magic(spec)
+    if magic is None or magic[3] or _whole_prefix(magic[1] or ".") != ".":
+        return False
+    return all(x.rstrip("/") == root.rstrip("/") for x in _where(".", root, root if magic[0] else cwd))
+
+
+def _pipe_rest_words(tokens: List[str], j: int) -> List[str]:
+    """Token từ `j` tới hết ống (dừng ở `;`/`&&`/`||`/`&` ngoài ngoặc) — mọi vế sau `|` cùng chuỗi dữ liệu. Cả vế là MỘT
+    nhóm `( … )`/`{ …; }` → bên trong nhóm (để `cd /tmp/x && tar xf -` đầu nhóm giữ đúng một thư mục)."""
+    depth, end, closed = 0, len(tokens), -1
+    for k in range(j, len(tokens)):
+        t = tokens[k]
+        depth += (t in ("(", "{")) - (t in (")", "}"))
+        closed = k if depth == 0 and closed < 0 and t in (")", "}") else closed
+        if depth <= 0 and _is_punct(t) and t not in ("|", "|&", ")") and not _is_redirect(t):
+            end = k
+            break
+    rest = tokens[j:end]
+    if rest[:1] in (["("], ["{"]) and closed == end - 1:
+        return rest[1:-2] if rest[-2:-1] == [";"] else rest[1:-1]
+    return rest
+
+
+def _pipe_unpacks_root(tail: List[str], root: str, cwd: Optional[str], depth: int = 0) -> bool:
+    """Vế sau ống có lệnh giải nén vào thư mục phủ gốc hay thư mục không biết (theo dõi `cd`; chuỗi của `sh -c`/`eval`
+    quét một tầng, sâu hơn → không biết = có thể là gốc)."""
+    for argv, cands in _commands_with_cwds(tail, cwd):
+        _tick()
+        n = normalize(argv)
+        script = _shell_c_script(argv) or (" ".join(n[1:]) if n[:1] == ["eval"] else None)
+        if script is not None:
+            here = cands[0] if len(cands) == 1 else None
+            if depth or _pipe_unpacks_root(tokenize(script), root, here, 1):
+                return True
+            continue
+        for d in _extract_here(n):
+            if set(d) & {"$", "`"} or None in cands:
+                return True
+            if any(_restore_covers(posixpath.join(root, x), root) for c in cands for x in _where(d, root, c)):
+                return True
+    return False
 
 
 def _go_argv_hits(
@@ -15822,8 +16534,7 @@ def _go_patch_state(argv: List[str], cands: Cands, match: Callable[[str], bool] 
 
 
 def _prod_patch_asks(cmd: str, placed: List[Tuple[List[str], Cands]]) -> List[str]:
-    """AUD-SEC-804: `patch`/`git apply`/`git am` với tệp diff đọc được có header `DECISIONS*.md` → BUDGET (diff mờ —
-    stdin, tệp chưa có — do lớp danh sách trắng `_patch_file_why`)."""
+    """AUD-SEC-804: diff có `DECISIONS*.md` → BUDGET. Diff mơ hồ do `_patch_file_why` xử lý."""
     if not PATCH_WORD_RE.search(cmd):
         return []
     return [
@@ -15845,13 +16556,12 @@ def _go_diff_state(src: str, here: Optional[str], am: bool, match: Callable[[str
     return GO_DIFF_TOUCHES if any(match(p) for p in _patch_header_paths(text)) else GO_DIFF_CLEAR
 
 
-# sổ giai đoạn và thư mục tổ tiên của nó (`docs/autopilot`, `docs`)
-LEDGER_PATHS = tuple(STAGE_LEDGER.rsplit("/", i)[0] for i in range(STAGE_LEDGER.count("/") + 1))
+LEDGER_PATHS = tuple(
+    dict.fromkeys("/".join(parts[:end]) for parts in LEDGER_COMPONENTS for end in range(1, len(parts) + 1))
+)
 
 
 def _ledger_hit(rel: str) -> bool:
-    """`rel` (có thể là glob, khớp từng cấp như shell — `docs/*` gồm `docs/autopilot`, `docs/*.md` thì không) là sổ giai
-    đoạn hay thư mục tổ tiên của nó: xoá/dời/khôi phục/chép đè là ghi tay sổ (AUD-HAR-154)."""
     parts = rel.split("/")
     return any(
         len(p.split("/")) == len(parts) and all(map(fnmatch.fnmatchcase, p.split("/"), parts)) for p in LEDGER_PATHS
@@ -15859,8 +16569,6 @@ def _ledger_hit(rel: str) -> bool:
 
 
 def _removed_targets(n: List[str]) -> List[str]:
-    """Đích bị xoá/dời đi/ghi đè cả cây: `rm`/`unlink`/`shred`, nguồn của `mv`/`git mv`, `git rm`, `find … -delete`,
-    pathspec của `git checkout <rev> --`/`git restore -s`."""
     name, args = (n[0], n[1:]) if n else ("", [])
     if name == "git" and args[:1] in (["rm"], ["mv"]):
         pos = _positionals(args[1:])
@@ -15873,9 +16581,46 @@ def _removed_targets(n: List[str]) -> List[str]:
     return _find_ledger_roots(args) if name == "find" else _git_file_targets(n)
 
 
+def _cli_cache_tree_asks(n: List[str], argv: List[str], root: str, cwd: Optional[str]) -> List[str]:
+    if n[:1] == ["find"]:
+        roots, i = _find_parts(n[1:])
+        expr = n[i + 1 :]
+        execs = _find_exec_argvs(expr)
+        writes = any(a and posixpath.basename(a[0]) not in FIND_READONLY_EXEC for a in execs)
+        if not writes and "-delete" not in expr:
+            return []
+        action = next(j for j, word in enumerate(expr) if word == "-delete" or word in FIND_EXEC)
+        single_exec = len(execs) == 1 and action + len(execs[0]) + 2 == len(expr) and str(expr[-1]) in FIND_EXEC_END
+        filters = [*expr[:action], "-print0"] if expr[action:] == ["-delete"] or single_exec else None
+        paths, uncertain = _cli_cache_candidates(root)
+        check = _find_traversal_check(n[1 : i + 1], expr) if paths else None
+        for start in roots:
+            for x in _where(start, root, cwd):
+                if check is not None and check(os.path.join(root, x)):
+                    return [CLI_CACHE_WHY.format(start)]
+                rel = _rel_dir(x, root)
+                reach = {
+                    p: posixpath.normpath(posixpath.join(start, posixpath.relpath(p, rel)))
+                    for p in paths
+                    if p == rel or p.startswith(rel + "/") or rel == "."
+                }
+                if reach and (
+                    filters is None
+                    or uncertain.intersection(reach)
+                    or not _xargs_find_safe([start, *filters], list(reach.values()), extra_names=())
+                ):
+                    return [CLI_CACHE_WHY.format(start)]
+        return []
+    base = _git_path_dir(n, argv, cwd)
+    paths = [
+        t
+        for t in _removed_targets(n)
+        if any(_cli_cache_fence(x, _rel_dir(x, root), root, parents=True) for x in _where(t, root, base))
+    ]
+    return list(map(CLI_CACHE_WHY.format, paths))
+
+
 def _find_ledger_roots(args: List[str]) -> List[str]:
-    """Gốc của `find … -delete` có thể trúng sổ: không bộ lọc tên, bộ lọc phủ định, hay mẫu tên/đường khớp một cấp của sổ
-    (`-name '*.json'`, `-path '*autopilot*'`) — `find docs -name evidence -delete` không đụng sổ."""
     expr = args[_find_parts(args)[1] :]
     vals = [expr[k + 1].lower() for k, a in enumerate(expr[:-1]) if a in FIND_NAME_TESTS]
     names = [p.rsplit("/", 1)[-1].lower() for p in LEDGER_PATHS]
@@ -15885,29 +16630,23 @@ def _find_ledger_roots(args: List[str]) -> List[str]:
 
 
 def _git_path_dir(n: List[str], argv: List[str], cwd: Optional[str]) -> Optional[str]:
-    """Thư mục mà pathspec của lệnh git tính từ: thư mục đang đứng qua các `-C` (`_git_dir`; không biết → None). Lệnh
-    khác git → `cwd`. `--work-tree` không xét (D-281): git khớp pathspec theo đường chỉ mục tính từ gốc cây, chưa có
-    mô hình đúng — giữ như trước (`cwd`)."""
     return _git_dir(argv, cwd) if n[:1] == ["git"] else cwd
 
 
 def _ledger_asks(n: List[str], argv: List[str], root: str, cwd: Optional[str]) -> List[str]:
-    """Ghi tay sổ giai đoạn qua thư mục: xoá/dời thư mục tổ tiên (`rm -r docs/autopilot`, `git mv docs …`, cả qua
-    `git -C docs`), hay chép/dời/liên kết vào thư mục có sẵn mà tên nguồn là tên sổ (`cp x/STAGE.json
-    docs/autopilot/`) — AUD-HAR-154."""
     removed = dict.fromkeys(_removed_targets(n))  # đích trùng chỉ giải một lần (`realpath` tốn theo độ sâu thư mục)
     base = _git_path_dir(n, argv, cwd) if removed else cwd  # chỉ đọc `-C` khi có đích xoá/dời
     found = dict.fromkeys(x for t in removed for x in _where(t, root, base))
     hits = [x for x in found if _ledger_hit(_rel_dir(x, root))]
     hits += [j for j in _copied_into(n, root, cwd) if _ledger_hit(_rel_dir(j, root))]
     hits += [x for t in _merge_roots(n) for x in _where(t, root, cwd) if _ledger_hit(_rel_dir(x, root))]
-    hits += [posixpath.join(root, STAGE_LEDGER)] if _merge_renamed(n) else []
+    if _merge_renamed(n):
+        hits.extend(posixpath.join(root, ledger) for ledger in EVIDENCE_LEDGERS)
     return [EVIDENCE_WHY.format(h) for h in dict.fromkeys(hits)]
 
 
 def _copy_into_positionals(n: List[str]) -> List[str]:
-    """Đối số vị trí của lệnh chép/dời VÀO thư mục có sẵn (nguồn…, đích): `cp`/`mv`/`install`/`ln`, cả `rsync`
-    (`rsync -a src/* docs/autopilot/` — AUD-SEC-340), `scp` đích cục bộ; `-t D` → (nguồn…, D); lệnh khác → rỗng."""
+    """Toán hạng nguồn rồi đích của cp/mv/install/ln, rsync và scp cục bộ (AUD-SEC-340)."""
     if n[:1] and n[0] in COPY_OPT_TABLES:
         t_dirs, pos, _ = _copy_opts(n[0], n[1:])
         return pos + t_dirs[-1:]
@@ -15917,8 +16656,7 @@ def _copy_into_positionals(n: List[str]) -> List[str]:
 
 
 def _copied_into(n: List[str], root: str, cwd: Optional[str]) -> List[str]:
-    """`đích/<tên nguồn>` khi lệnh chép/dời VÀO thư mục (đích kết `/` hay đã là thư mục): `cp -r X/.claude .` gộp đè
-    `./.claude` có sẵn — luật đích bảo vệ phải xét cả đường này, không chỉ `.` (AUD-SEC-470)."""
+    """AUD-SEC-470: `đích/<tên nguồn>` khi chép/dời vào thư mục hiện hữu hoặc đích kết bằng `/`."""
     pos = _copy_into_positionals(n)
     if len(pos) < 2 or REMOTE_SPEC_RE.match(pos[-1]):
         return []
@@ -15927,8 +16665,7 @@ def _copied_into(n: List[str], root: str, cwd: Optional[str]) -> List[str]:
 
 
 def _copied_names(n: List[str], src: str) -> List[str]:
-    """`_copied_name`; cp giữ đường thì CẢ tên cuối — `--parents` có thể đến từ viết tắt mơ hồ (`--p`: parents/preserve,
-    AUD-SEC-495) mà bản chạy thật hiểu khác."""
+    """Khi cp giữ đường, xét cả tên cuối vì `--p` có thể là `--preserve` (AUD-SEC-495)."""
     name = _copied_name(n, src)
     base = posixpath.basename(src.rstrip("/"))
     return [name] if n[:1] != ["cp"] or name == base else [name, base]
@@ -16343,9 +17080,14 @@ def _tar_extract_dirs(args: List[str]) -> List[str]:
             dirs.append(cur)
         elif not k and not dirs:  # thành viên nêu trước `-C` đầu tiên giải vào thư mục đang đứng (AUD-SEC-471)
             dirs.append(".")
+    return (dirs or ["."]) + [posixpath.join(cur, t) for t in _tar_tops(opts)]
+
+
+def _tar_tops(opts: OptItems) -> List[str]:
+    """Thư mục `--one-top-level[=D]` (vắng D = tên archive bỏ đuôi), tương đối với thư mục `-C` cuối."""
     archive = posixpath.basename(next((v for k, v in opts if k in ("f", "file") and v), ""))
     tops = [v if v is not None else TAR_SUFFIX_RE.sub("", archive) for k, v in opts if k == "one-top-level"]
-    return (dirs or ["."]) + [posixpath.join(cur, t) for t in tops if t]
+    return [t for t in tops if t]
 
 
 def _rel_dir(target: str, root: str) -> str:
@@ -16362,14 +17104,12 @@ def _target_kind(target: str, root: str) -> str:
     return path_kind(rel, root) or ("gate" if _dir_holds_gate(rel, root) else "")
 
 
-# Thư mục NGOÀI dự án (`mv x /tmp`) đọc tối đa chừng này mục (D-097): /tmp ≈ 20k mục làm mỗi lệnh chậm ~2,5 s; thư mục
-# nhỏ hơn thì xét đủ như trong dự án, kể cả mẫu wildcard (`tsconfig*.json`) — strict vẫn hỏi `cp x OUT/ts/`.
+# D-097: giữ trần lượt đọc thư mục (`/tmp` có thể chứa hàng chục nghìn mục).
 OUTSIDE_SCAN_MAX = 256
 
 
 def _outside_names(d: str) -> Optional[List[str]]:
-    """Tên mục của thư mục ngoài dự án `d`; None khi quá OUTSIDE_SCAN_MAX mục hoặc không đọc được (chỉ kiểm tên đích
-    danh); không phải thư mục → rỗng."""
+    """Tên mục của d. None khi quá trần hoặc lỗi đọc. Đường ngoài thư mục cho danh sách rỗng."""
     if not os.path.isdir(d) or os.path.islink(d):
         return []
     names: List[str] = []
@@ -17111,7 +17851,12 @@ def _command_verdict(
     n: List[str], argv: List[str], root: str, cwd: Optional[str], gdir: Optional[str]
 ) -> Tuple[str, str]:
     """`command_rules` rồi nới việc chỉ trong dự án/tmp ở pha build (ADR-0040)."""
-    verdict = command_rules(n, root, (gdir if n[0] == "git" else cwd) or root)
+    bound = GH_MERGE_ENV.set(_gh_merge_env(argv, root, cwd)) if n[0] == "gh" else None
+    try:
+        verdict = command_rules(n, root, (gdir if n[0] == "git" else cwd) or root)
+    finally:
+        if bound is not None:
+            GH_MERGE_ENV.reset(bound)
     forged = verdict[1].startswith(REMOTE_REF_MARK)  # giả ref remote: không nới ở pha build (AUD-SEC-119)
     return ("", "") if verdict[0] in BLOCKING and not forged and build_local_command(n, argv, root, cwd) else verdict
 
@@ -17521,7 +18266,7 @@ def _scan_one(
     if decision == "deny":
         return f"Lệnh bị khung chặn ({why}): {' '.join(argv)[:300]}. Muốn làm thật thì người dùng tự chạy."
     if decision == "ask":
-        asks.append(f"{why}: {' '.join(argv)[:200]}")
+        asks.append(_copy_reason_code(f"{why}: {' '.join(argv)[:200]}", why))
     if decision == "allow":  # chỉ hiệu lực khi cả lệnh Bash là đúng một lệnh này (bash_decision)
         res["allow"] = why
     bypass = (
@@ -17555,7 +18300,10 @@ def _scan_one(
 
 
 SCAN_CALLS = 600  # số lệnh con tối đa MỖI quyết định (lệnh bình thường dùng < 20)
-SCAN_SECONDS = 8.0  # hạn giờ quét một quyết định; hook có timeout 1200 s — quá hạn thì lệnh chạy không qua guard
+# Hạn giờ quét một quyết định (`ScanBudget.overdue` — lượt quét vượt → chặn); cả quyết định gốc có `DECISION_SECONDS`
+# (`_tick` ném `ScanTimeout`, `bash_decision` đổi thành BUDGET deny). Hook guard có timeout 1200 s với `"onFailure":
+# "block"` ở `.claude/settings.json`: hook quá giờ thì lệnh bị CHẶN (ADR-0040, `LOOP-DESIGN-010`), không chạy qua guard.
+SCAN_SECONDS = 8.0
 MAX_REWRITE = 8  # số lần viết lại CÙNG lệnh (thay biến, lệnh bọc) lồng nhau; vượt → chặn (`flock l ` ×10 + lệnh)
 CMD_MAX_CHARS = 262144  # lệnh dài hơn → chặn: quét gần bậc hai theo độ dài (4 MB từng mất > 600 s, quá timeout hook)
 REWRITE_MAX_CHARS = 65536  # bản viết lại dài hơn (biến 4 KB nhân lên nhiều lần) → chặn, không quét chậm hay bỏ qua
@@ -18874,7 +19622,10 @@ XARGS_WRITERS = {
 
 
 LEDGER_DIR_PARTS = STAGE_LEDGER.split("/")[:-1]
-LEDGER_NAME = posixpath.basename(STAGE_LEDGER)
+# Tính các đoạn thư mục một lần. Bộ quét xargs xét từng đối số của lệnh.
+LEDGER_DIR_SLICES = {
+    path[-1]: [path[a:b] for a in range(len(path) - 1) for b in range(a + 1, len(path))] for path in LEDGER_COMPONENTS
+}
 
 
 def _names_evidence(t: str) -> bool:
@@ -18890,22 +19641,22 @@ def _names_ledger(t: str) -> bool:
     parts = [p for p in t.split("/") if p not in ("", ".")]
     if not parts:
         return False
-    if fnmatch.fnmatchcase(LEDGER_NAME, parts[-1]):
-        dirs, k = parts[:-1], min(len(parts) - 1, len(LEDGER_DIR_PARTS))
-        tail = all(map(fnmatch.fnmatchcase, LEDGER_DIR_PARTS[len(LEDGER_DIR_PARTS) - k :], dirs[len(dirs) - k :]))
+    return any(_names_one_ledger(t, parts, ledger) for ledger in LEDGER_COMPONENTS)
+
+
+def _names_one_ledger(t: str, parts: list[str], ledger: list[str]) -> bool:
+    folders = ledger[:-1]
+    if fnmatch.fnmatchcase(ledger[-1], parts[-1]):
+        dirs, k = parts[:-1], min(len(parts) - 1, len(folders))
+        tail = all(map(fnmatch.fnmatchcase, folders[len(folders) - k :], dirs[len(dirs) - k :]))
         if tail if dirs else _has_alnum(parts[-1]):
             return True
     if t.startswith("/"):  # tuyệt đối: đuôi là `docs`, `docs/autopilot` của một gốc nào đó
-        pairs = [(LEDGER_DIR_PARTS[:b], parts[-b:]) for b in range(1, len(LEDGER_DIR_PARTS) + 1)]
+        pairs = [(folders[:b], parts[-b:]) for b in range(1, len(folders) + 1)]
     else:  # tương đối: cả từ (bỏ `..` đầu) là một đoạn liền của thư mục sổ — thư mục đang đứng không biết
         rel = list(itertools.dropwhile(lambda p: p == "..", parts))
-        pairs = [(x, rel) for x in LEDGER_DIR_SLICES]
+        pairs = [(x, rel) for x in LEDGER_DIR_SLICES[ledger[-1]]]
     return any(len(x) == len(w) and _has_alnum(w[0]) and all(map(fnmatch.fnmatchcase, x, w)) for x, w in pairs)
-
-
-LEDGER_DIR_SLICES = [
-    LEDGER_DIR_PARTS[a:b] for a in range(len(LEDGER_DIR_PARTS)) for b in range(a + 1, len(LEDGER_DIR_PARTS) + 1)
-]
 
 
 def _has_alnum(s: str) -> bool:
@@ -19048,13 +19799,15 @@ def _find_pat_may_match(test: str, pat: str) -> bool:
     """Mẫu `-name`/`-path` có thể khớp sổ: `-name` so tên sổ; `-path` (`*` khớp cả `/`) so phần chữ sau `*` cuối với đuôi
     đường dẫn sổ. `[`/`?`/`\\` (fnmatch của find khác Python: `[^…]`, `\\.`) → coi như khớp; mẫu không nguyên văn (`$(…)`,
     `$VAR` chưa giải, backtick — review blk-guard) → coi như khớp."""
-    name, pat = (LEDGER_NAME.lower(), pat.lower()) if test.startswith("-i") else (LEDGER_NAME, pat)
+    names = [parts[-1] for parts in LEDGER_COMPONENTS]
+    if test.startswith("-i"):
+        names, pat = [name.lower() for name in names], pat.lower()
     if re.search(r"[$`]", pat):
         return True
     if test in LEDGER_FIND_NAME:
-        return bool(re.search(r"[\[\\]", pat)) or fnmatch.fnmatchcase(name, pat)
+        return bool(re.search(r"[\[\\]", pat)) or any(fnmatch.fnmatchcase(name, pat) for name in names)
     tail = pat.rsplit("*", 1)[-1]
-    return bool(re.search(r"[?\[\\]", tail)) or name.endswith(tail) or tail.endswith(name)
+    return bool(re.search(r"[?\[\\]", tail)) or any(name.endswith(tail) or tail.endswith(name) for name in names)
 
 
 # `git push` mà guard không biết đích (T-1523): push là hành động không đảo ngược ở nhánh chính, nên đích không giải được
@@ -19882,7 +20635,7 @@ def _container_asks(ctr: List[Tuple[str, List[str]]], depth: int, budget: Option
             raise ScanTooComplex(f"lệnh trong container: {sub['reason']} (AUD-SEC-247)")
         why = str(sub["reason"]).removeprefix(ASK_PREFIX) if sub["decision"] in ("deny", "ask") else ""
         why = why or _wipes_bind(script, dests)
-        out += [f"lệnh trong container: {why}"] if why else []
+        out += [_copy_reason_code(f"lệnh trong container: {why}", sub["reason"])] if why else []
     return out
 
 
@@ -19931,7 +20684,7 @@ def _scan_scripts(
         if sub["decision"] in ("ask", "allow") or sub["commit"]:  # T-3952 F1: dấu commit lồng/bản viết lại
             parts = [str(sub["reason"])] * bool(sub["reason"])
             parts += [_nested_commit_note(sub, deeper, budget)] if sub["commit"] else []
-            asks.append(f"lệnh lồng trong shell: {' — '.join(parts)}")
+            asks.append(_copy_reason_code(f"lệnh lồng trong shell: {' — '.join(parts)}", sub["reason"]))
     return ""
 
 
@@ -19951,7 +20704,8 @@ def _scan_nested(
     nhiều nhất của một lệnh (`_cwd_picks`) — nguồn lồng lấy ở mọi ứng viên (D-347)."""
     if max([0, *(_for_words(c) for c in split_commands(tokens))]) > VAR_FOR_PICKS:
         return f"Lệnh quá phức tạp để guard quét hết (vòng `for` hơn {VAR_FOR_PICKS} giá trị khác nhau): chia nhỏ lệnh."
-    asks += _opaque_shells(tokens) + _xargs_evidence(tokens, cmd)
+    asks += _opaque_shells(tokens) + _xargs_evidence(tokens, cmd) + _archive_pipe_asks(tokens, root, cwd)
+    asks += _heredoc_list_asks(cmd, root, cwd)
     push_deny, push_asks = _unresolved_push(cmd, tokens, root, cwd or root)
     if push_deny:
         return push_deny
@@ -20404,8 +21158,8 @@ def _ledger_dest_hits(script: str, root: str, here: Optional[str]) -> List[str]:
     ]
     for src, lit in _into_write_dests(script):
         rels = [_rel_dir(x, root) for x in _where(lit, root, here)]
-        top = src is None or posixpath.basename(src.rstrip("/")) == LEDGER_DIR_PARTS[-1]
-        if any(_ledger_hit(r) and (r != LEDGER_PATHS[-1] or top) for r in rels):
+        top = src is None or any(posixpath.basename(src.rstrip("/")) == p[-2] for p in LEDGER_COMPONENTS)
+        if any(_ledger_hit(r) and (r != "docs" or top) for r in rels):
             out.append(lit)
     return out
 
@@ -20935,10 +21689,11 @@ def _ledger_tail(lit: str, script: str) -> bool:
     (`docs`, `autopilot` — trong một chuỗi hay nhiều): `Path("docs", "autopilot", "STAGE.json")`, `Path("docs") /
     "autopilot" / "STAGE.json"` (AUD-SEC-340). Tên sổ trong thư mục tạm hay chỉ là chữ ghi ra file khác thì không
     (review lượt 2)."""
-    if not ("/" + STAGE_LEDGER).endswith("/" + lit):
+    candidates = [parts for path, parts in zip(EVIDENCE_LEDGERS, LEDGER_COMPONENTS) if ("/" + path).endswith("/" + lit)]
+    if not candidates:
         return False
     named = {p for x in LITERAL_RE.finditer(script) for p in _literal(x).split("/")}
-    return set(LEDGER_DIR_PARTS) <= named
+    return any(set(parts[:-1]) <= named for parts in candidates)
 
 
 class _WriteProbe:
@@ -20978,7 +21733,7 @@ def _interp_literal_ask(
         # tên sổ giai đoạn đứng riêng (`Path("docs/autopilot", "STAGE.json")`, `os.path.join(…, "STAGE.json")`) như
         # đường đủ — AUD-SEC-340
         kind = "evidence" if _ledger_tail(lit, script) else kind
-        fence = _is_fence(target, root)
+        fence = _fence_why(target, root, lit)
         git_hook = (
             _gitfile_target(target, root)
             or _global_git_config(target)
@@ -20996,7 +21751,7 @@ def _interp_literal_ask(
         if not (direct or not ro):
             continue
         if fence:
-            return FENCE_WHY.format(f"{lit} — {how}")
+            return fence.replace(lit + ")", f"{lit} — {how})", 1)
         if git_hook:  # AUD-SEC-083: như `>> .git/config`
             return GIT_HOOK_WHY.format(f"{lit} — {how}")
         if kind == "secret":  # AUD-SEC-049: dấu chặn như chuyển hướng, không chỉ hỏi
@@ -21547,6 +22302,9 @@ GH_UPLOADS: Dict[Tuple[str, ...], Tuple[str, ...]] = {
         "--notes-start-tag",
     ),
 }
+# AUD-SEC-997a: `new` = `create` (gh 2.95 `--help` ALIASES)
+GH_UPLOADS[("release", "new")] = GH_UPLOADS[("release", "create")]
+GH_UPLOADS[("gist", "new")] = GH_UPLOADS[("gist", "create")]
 GH_UPLOAD_VALUE_OPTS = (*GH_GLOBAL_VALUE_OPTS, *{o for v in GH_UPLOADS.values() for o in v})
 # Cờ `gh` đọc file để đăng (`--body-file`/`--notes-file`/`-F` của issue/pr/release; `-F k=@f` của `workflow run`).
 GH_FILE_FLAGS = ("--body-file", "--notes-file", "-F")
@@ -21599,7 +22357,7 @@ def _gh_reading_uploads(args: List[str]) -> List[str]:
         return _gh_api_files(args)
     opts = GH_UPLOADS.get(head)
     files = [] if opts is None else [f.split("#", 1)[0] for f in _positionals(args, (*GH_GLOBAL_VALUE_OPTS, *opts))[2:]]
-    if head == ("gist", "create") and (not files or "-" in args):  # `cat .env | gh gist create` (AUD-SEC-075)
+    if head in (("gist", "create"), ("gist", "new")) and (not files or "-" in args):  # `cat .env | gh gist create`
         files.append("-")
     return files + _gh_flag_files(args)
 
@@ -21618,19 +22376,14 @@ COPY_VALUE_OPTS = {
 }
 CLOUD_URL_RE = re.compile(r"(?:s3|gs|az|r2|b2)://")
 CLOUD_COPIERS = ("aws", "gsutil", "rclone", "gcloud", "azcopy")
-# ADR-0076 lát 0: tên lệnh có luật — lệnh đơn mà basename từ đầu thuộc tập này qua cổng tập con dương
-# (`_ruled_word_why`, lát 2). Gom từ bảng có sẵn: git/gh, shell, eval/source, trình bọc và mọi tên luật của
-# `_scan_command` (bắc cầu, cả phương thức lớp) rẽ nhánh; `GuardGateNamesTest` đọc mã và khẳng định các tập khớp nhau —
-# tên rẽ nhánh mà bộ đọc không thấy (biến vòng lặp/comprehension, kết quả hàm phụ) khai ở `GATE_UNREAD` của test kèm lý
-# do và lệnh mẫu. Rẽ nhánh theo tiền tố hay biểu thức chính quy (`mkfs*`, `git-<lệnh con>`, `INTERP_RE`: `python3.12`,
-# `pypy3`, `nodejs`) không nằm ở đây — tập hợp không biểu diễn được (review #526).
-# D-434: tên luật có rẽ nhánh nhưng KHÔNG kích hoạt cổng — trình thông dịch không phải shell (ADR-0076: `python3
-# scripts/xt.py …` không qua cổng) và lệnh chỉ đọc/in (bảng thụ động của D-432): không thuộc bảng ghi tệp, chạy lệnh từ
-# đối số, ra mạng hay ghi biến theo tên nào của guard (`GuardGateNamesTest.ACTIVE_TABLES`). Ngoại lệ đã biết, có từ trước
-# ADR-0076 (guard cho qua, không thuộc bảng ghi/chạy nào): `less -o FILE` ghi tệp. Công cụ đọc có cờ chạy chương
-# trình (`READER_EXEC_OPTS`: `rg --pre`, `ugrep --filter`, `bat --pager`, `less --lesskey-*`…) ở `GATE_NAMES` để cờ có mở rộng (`--pre$E`)
-# qua cổng (AUD-SEC-727). Lệnh đọc mà có dạng ghi (`sort -o`, `uniq in out`, `touch`, `tee`, trình soạn thảo, formatter) ở lại `GATE_NAMES`; `printf` cũng vậy
-# (D-439: `printf -v VAR` ghi biến như `read`/`let`).
+# ADR-0076 lát 0: tên lệnh có luật — lệnh đơn có basename từ đầu thuộc tập này qua cổng tập con dương (`_ruled_word_why`,
+# lát 2): git/gh, shell, eval/source, trình bọc và mọi tên luật rẽ nhánh của `_scan_command` (bắc cầu). `GuardGateNamesTest`
+# khẳng định các tập khớp mã; tên bộ đọc không thấy khai ở `GATE_UNREAD` của test. Rẽ nhánh theo tiền tố/regex (`mkfs*`,
+# `git-<lệnh con>`, `INTERP_RE`) không nằm ở đây (review #526).
+# D-434: tên luật rẽ nhánh nhưng KHÔNG kích hoạt cổng — trình thông dịch không phải shell, lệnh chỉ đọc/in (D-432): không
+# thuộc bảng ghi/chạy/ra mạng/ghi biến nào (`GuardGateNamesTest.ACTIVE_TABLES`); ngoại lệ có từ trước: `less -o FILE`.
+# Công cụ đọc có cờ chạy chương trình (`READER_EXEC_OPTS`, AUD-SEC-727), lệnh đọc có dạng ghi (`sort -o`, `tee`) và
+# `printf -v` (D-439) ở `GATE_NAMES`.
 GATE_PASSIVE: FrozenSet[str] = frozenset(
     "python python3 node perl ruby php cat tac head tail wc grep egrep fgrep zgrep diff cmp jq echo"
     " date true false nproc pwd ls whoami hostname uname id test [ [[ basename dirname readlink realpath stat file"
@@ -22354,7 +23107,10 @@ def _push_lock_rule(argv: List[str], n: List[str], env: Dict[str, str]) -> Tuple
     explicit = any("$" not in r and "`" not in r for r in _push_refs(n[2:])[1:])
     pairs = [(k.strip(), v.strip()) for k, v in _git_oneshot_config(argv, env)]
     hit = next((k for k, v in pairs if _push_lock_key(k, v, explicit)), "")
-    return ("ask", f"{PUSH_ALL_WHY} — {PUSH_LOCK_WHY.format(hit)}") if hit else ("", "")
+    if hit:
+        return "ask", f"{PUSH_ALL_WHY} — {PUSH_LOCK_WHY.format(hit)}"
+    follow = next((k for k, v in pairs if _follow_tags_on(k, v)), "")  # cả khi có refspec
+    return ("ask", f"{FOLLOW_TAGS_WHY} — {PUSH_LOCK_WHY.format(follow)}") if follow else ("", "")
 
 
 # F3: `git push` không refspec đọc cấu hình HIỆU LỰC của repo (chỉ đọc, có hạn giờ): mirror → ép; `remote.*.push`/
@@ -23216,7 +23972,11 @@ def _remote_exec_scan(tokens: List[str], depth: int, asks: List[str], budget: Sc
         why = d.reason if policy_action(d) == "deny" and not local_wipe and not loose else ""
         why = why or (_remote_data_destroy(script) if remote_db else "")
         why = why or (_remote_dyn_destroy(script) if exact and root == REMOTE_EXEC_ROOT else "")
-        asks += [f"{REMOTE_EXEC_MARK} (T-3952): {why[:300]}"] if why else []
+        asks += (
+            [_copy_reason_code(f"{REMOTE_EXEC_MARK} (T-3952): {why[:300]}", sub["reason"] if why == d.reason else "")]
+            if why
+            else []
+        )
     return ""
 
 
@@ -23367,7 +24127,9 @@ def _rough_budget(res: Dict[str, object], cmd: str) -> Dict[str, object]:
     Quyết định cuối không nhẹ đi; lệnh cần hai lần đọc (`LitWord`) mà chỉ lần đọc cũ chặn thì mã có thể thành BUDGET
     (`_stricter_reading` hoà lấy lần đọc mới)."""
     # AUD-SEC-988/989: câu hỏi của luật hàng rào mới không giữ được lệnh khỏi BUDGET (không nhẹ hơn nền ở strict)
-    new_rule = res.get("decision") == "ask" and _new_fence_ask(str(res.get("reason") or ""))
+    new_rule = res.get("decision") == "ask" and (
+        _new_fence_ask(str(res.get("reason") or "")) or res.get("code") in MERGE_BLOCK_CODES
+    )
     if policy_action(decide(res)) == "deny" and not new_rule:
         return res
     return {**res, "decision": "deny", "reason": _budget_result(cmd, SHLEX_UNCLOSED_WHY)["reason"], "code": BUDGET}
@@ -23545,6 +24307,7 @@ def _bash_decision(
         else ""
     )
     deny_reason = deny_reason or _nested_commit_deny(res, asks, commands, budget, depth)  # T-3952 F1, sau ghi công
+    deny_reason = deny_reason or (_gh_release_split(cmd) if strict else "")
     if deny_reason:
         res.update(decision="deny", reason=deny_reason)
         return res
@@ -23556,7 +24319,8 @@ def _bash_decision(
     if allow and (len(commands) > 1 or not PLAIN_MERGE_RE.fullmatch(cmd.strip())):
         asks.append(f"{EXTERNAL_ASK} — tự merge chỉ khi lệnh đứng một mình")
     if asks:
-        res.update(decision="ask", reason=ASK_PREFIX + "; ".join(dict.fromkeys(asks)))
+        reason = _copy_reason_code(ASK_PREFIX + "; ".join(dict.fromkeys(asks)), *asks)
+        res.update(_reason_result("ask", reason))
     elif allow:
         res.update(decision="allow", reason=f"Khung cho tự merge (ADR-0013) — {allow}")
     return res
@@ -23661,7 +24425,13 @@ UNSURE_CODES = frozenset(
     {UNPARSED, BUDGET, BRACE_OVERFLOW, NEST_TOO_DEEP, UNRESOLVED_TARGET, "OPAQUE_EXEC", "UNVERIFIED"}
 )
 # Bảng chính sách mặc định: mã → hành động. Mã vắng bảng giữ hành động gốc. ask không nguy hiểm → "" (cho qua).
-POLICY: Dict[str, str] = {**{c: "deny" for _, c in REASON_CODES}, UNPARSED: "deny", OTHER_ASK: "", RULE_DENY: "deny"}
+POLICY: Dict[str, str] = {
+    **{c: "deny" for _, c in REASON_CODES},
+    **dict.fromkeys(MERGE_BLOCK_CODES, "deny"),
+    UNPARSED: "deny",
+    OTHER_ASK: "",
+    RULE_DENY: "deny",
+}
 # Nhóm chặn: hành động gốc ask/deny. `unsure` trong nhóm chặn → deny ở mọi adapter (bash/mcp/edit/permission).
 BLOCKING = frozenset({"ask", "deny"})
 
@@ -23694,8 +24464,10 @@ def reason_code(action: str, reason: str) -> str:
 def decide(out: Dict[str, object]) -> Decision:
     """Dựng `Decision` từ kết quả bộ luật (dict của bash/edit/mcp)."""
     action = str(out.get("decision") or "")
-    reason = str(out.get("reason", "")).removeprefix(ASK_PREFIX)
-    code = str(out.get("code") or reason_code(action, reason))
+    raw_reason = out.get("reason", "")
+    reason = str(raw_reason).removeprefix(ASK_PREFIX)
+    source_code = raw_reason.code if isinstance(raw_reason, CodedReason) else ""
+    code = str(out.get("code") or source_code or reason_code(action, reason))
     unsure = code in UNSURE_CODES or out.get("confidence") == "unsure"
     missing = (code,) if unsure else ()
     return Decision(action, code, "unsure" if unsure else "sure", missing, reason)
@@ -23769,7 +24541,27 @@ def _failure_decision(mode: str, payload: object, cmd: object) -> Dict[str, obje
     return {"decision": ""}
 
 
-NUL_FIELDS = ("decision", "reason", "commit", "no_verify", "commit_dir")
+NUL_FIELDS = ("decision", "reason", "commit", "no_verify", "commit_dir", "commit_alone")  # trường mới nối cuối
+# Lệnh có ký tự này (kể cả trong nháy: `$(…)` trong nháy kép vẫn chạy) thì không khẳng định được là commit đứng một mình.
+# `#`: shlex coi `#` giữa từ là chú thích và cắt phần sau, bash thì không (`-m fix#12 --interactive < feed`).
+_COMMIT_ALONE_BAD = re.compile(r"[$`\n\r\\#]")
+
+
+def commit_alone(cmd: str) -> bool:
+    """Cả lệnh Bash là đúng một `git commit …` đứng một mình (T-4013, D-518): không toán tử shell ngoài nháy, không mở
+    rộng, không xuống dòng, không `--interactive` (gọi `git add -i`, thêm được tệp mới). Khi đó tệp CHƯA TRACK không vào
+    được commit nên cổng commit bỏ chúng khỏi tập tệp đổi. Nghi ngờ → False: cổng giữ cách thận trọng cũ."""
+    if _COMMIT_ALONE_BAD.search(cmd):
+        return False
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    if words[:2] != ["git", "commit"] or any(w and set(w) <= set(";&|<>()") for w in words):
+        return False
+    return not any(w.startswith("--int") for w in words[2:])  # git nhận mọi tiền tố duy nhất của --interactive
 
 
 def _sh_field(v: object) -> str:
@@ -23789,7 +24581,12 @@ def _rule_decision(mode: str, payload: Any, root: str) -> Dict[str, object]:
         cmd = tool_input.get("command")
         cwd = payload.get("cwd")
         cwd = cwd if isinstance(cwd, str) and posixpath.isabs(cwd) else None
-        return bash_decision(cmd, root, cwd) if isinstance(cmd, str) and cmd else {"decision": ""}
+        if not (isinstance(cmd, str) and cmd):
+            return {"decision": ""}
+        res = bash_decision(cmd, root, cwd)
+        if res.get("commit"):
+            res["commit_alone"] = commit_alone(cmd)
+        return res
     if mode == "edit":
         path = tool_input.get("file_path") or tool_input.get("notebook_path")  # NotebookEdit (AUD-HAR-036)
         d, r = edit_decision(path, root, tool_input) if isinstance(path, str) and path else ("", "")
@@ -23797,7 +24594,7 @@ def _rule_decision(mode: str, payload: Any, root: str) -> Dict[str, object]:
     if mode == "mcp":
         name = payload.get("tool_name")
         d, r = mcp_decision(name, tool_input, root) if isinstance(name, str) else ("", "")
-        return {"decision": d, "reason": r}
+        return _reason_result(d, r)
     return {"decision": ""}
 
 
@@ -23818,10 +24615,8 @@ CORE_ACTION_KEYS = ("command", "path", "tool_name")
 
 
 def _core_decision(raw: Any) -> Dict[str, object]:
-    """`{tool, command|path|tool_name, input, cwd, project_dir}` (ADR-0064) → quyết định của bộ luật. Không phải object →
-    không có gì để chặn (stdin rác, LOOP-HARNESS-018); có lệnh/đường/tool mà không suy ra chế độ, hay `command` không phải
-    chuỗi → deny UNPARSED — adapter truyền sai tên tool không được thành cho qua im lặng (AUD-SEC-346). Gốc dự án:
-    `project_dir` tuyệt đối → `CLAUDE_PROJECT_DIR` → cwd (AUD-HAR-201: host khác Claude không đặt biến đó)."""
+    """Chuẩn hoá payload adapter (ADR-0064); bỏ qua stdin rác (LOOP-HARNESS-018), chặn thao tác sai schema.
+    Ưu tiên `project_dir` tuyệt đối → `CLAUDE_PROJECT_DIR` → cwd (AUD-HAR-201)."""
     if not isinstance(raw, dict):
         return {"decision": ""}
     tool = str(raw.get("tool") or "").strip().lower()
@@ -23834,9 +24629,11 @@ def _core_decision(raw: Any) -> Dict[str, object]:
     tool_input.setdefault("file_path", raw.get("path"))
     pd = raw.get("project_dir")
     root = pd if isinstance(pd, str) and os.path.isabs(pd) else os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    return _rule_decision(
-        mode, {"tool_name": raw.get("tool_name"), "tool_input": tool_input, "cwd": raw.get("cwd")}, root
-    )
+    payload = {"tool_name": raw.get("tool_name"), "tool_input": tool_input, "cwd": raw.get("cwd")}
+    try:
+        return _rule_decision(mode, payload, root)
+    except Exception:
+        return _failure_decision(mode, payload, _payload_cmd(payload))
 
 
 def _core_output(out: Dict[str, object]) -> int:

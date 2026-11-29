@@ -1,4 +1,5 @@
 # .xtemplates/
 
-Bản sao khung X-Templates (chỉ đọc). Cập nhật: chạy lại `install.py` từ bản khung mới.
-Ghép blueprint: `python3 .xtemplates/scripts/xt.py compose --profile <p> --scale <S|M|L> --out BLUEPRINT.md`.
+Áp dụng từ phiên bản v3.37.0 của dự án X-Templates (https://github.com/www-donghanhcungban-org/X-Templates).
+
+Công cụ quy trình của dự án, do `install.py` và `xt.py upgrade` quản lý — không sửa tay.
