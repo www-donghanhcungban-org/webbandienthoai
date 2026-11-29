@@ -3,7 +3,7 @@ title: Môi trường dev/staging/prod, cấu hình, secrets theo môi trường
 kind: module
 prefix: WF-ENV
 applies_to: [web-app, api-service, ai-agent, agentic-system, data-ml, monorepo, blockchain, static-site, mobile-app, desktop-app, embedded-iot]
-updated: 2026-10-14
+updated: 2026-11-21
 ---
 
 # Môi trường dev/staging/prod, cấu hình, secrets theo môi trường
@@ -47,7 +47,7 @@ updated: 2026-10-14
 - [ ] `WF-ENV-005` **MUST@L** Không rẽ nhánh nghiệp vụ theo tên môi trường (`if (env === 'production')`) trong code nghiệp vụ; khác biệt hành vi phải là biến cấu hình/flag riêng. → Kiểm: grep `=== 'production'`/`== "prod"` ngoài module env/bootstrap = 0 (allowlist có lý do). · Nguồn: 12-factor III (không nhóm theo môi trường)
 - [ ] `WF-ENV-006` **MUST** Cùng artefact/image cho staging và prod (tag theo commit SHA), chỉ cấu hình khác; không build riêng cho prod. → Kiểm: digest image staging == prod cho cùng release; log deploy ghi digest. · Nguồn: 12-factor V
 - [ ] `WF-ENV-007` **MUST@L** Staging dùng cùng loại + major version backing service (DB, cache, queue, object storage) với prod; local dev có Docker Compose/devcontainer dựng cùng loại. → Kiểm: `docker-compose.yml`/IaC ghi image version; bảng so sánh phiên bản staging ↔ prod trong `docs/ops/`. · Nguồn: 12-factor X Dev/prod parity
-- [ ] `WF-ENV-008` **MUST** Deploy prod qua gate: `environment: production` có required reviewers (≠ người kích), deployment branches giới hạn `main`/tag; staging tự động. → Kiểm: cấu hình environment có reviewer + prevent self-review; log deploy có người duyệt. · Nguồn: GitHub Managing environments for deployment
+- [ ] `WF-ENV-008` **MUST** Deploy production qua cổng của môi trường, giới hạn nhánh/tag và bật prevent self-review khi có required reviewers. Người duyệt environment vẫn phải duyệt tại nhà cung cấp. Người hoặc agent có `grant: deploy` đúng môi trường trên nhánh mặc định mới thực hiện rollout sau khi ứng viên có chữ ký và smoke xanh. → Kiểm: đối chiếu environment/ruleset và grant, digest, receipt cùng bản qua `xt.py deploy status --env prod --json`. · Nguồn: GitHub Managing environments for deployment
 - [ ] `WF-ENV-009` **MUST@L** Preview environment cho mỗi PR (URL trong PR), secrets/sandbox riêng, dữ liệu seed, tự huỷ khi đóng PR; preview **không** trỏ dữ liệu prod. → Kiểm: job preview + cleanup; biến `DATABASE_URL` của preview ≠ prod (guard so sánh host). · Nguồn: khung cũ `quality-supplements.md` N1.6 (Vercel Preview làm staging)
 - [ ] `WF-ENV-010` **MUST@M** Dữ liệu staging/preview là seed/synthetic hoặc đã ẩn danh hoá; không copy PII prod; quy trình ẩn danh có kiểm. → Kiểm: script seed/anonymize trong repo; quét PII mẫu trên staging = 0; xem [`../16-compliance-privacy/privacy-by-design.md`](../16-compliance-privacy/privacy-by-design.md).
 - [ ] `WF-ENV-011` **MUST@L** Feature flag: mọi flag có tên, chủ, ngày tạo, mục đích, hạn dọn; kill switch cho tính năng rủi ro; đánh giá flag có timeout/fallback khi provider lỗi (fail-safe về mặc định). → Kiểm: registry flag (file/DB) có các trường; job cảnh báo flag quá hạn; test provider lỗi → giá trị mặc định. · Nguồn: OpenFeature specification

@@ -3,7 +3,7 @@ title: Kế hoạch & ước lượng: chia nhỏ, cổng, WIP, deadline thật
 kind: module
 prefix: PM-PLAN
 applies_to: [all]
-updated: 2026-10-16
+updated: 2026-11-26
 ---
 
 # Kế hoạch & ước lượng: chia nhỏ, cổng, WIP, deadline thật
@@ -43,7 +43,7 @@ updated: 2026-10-16
 - [ ] `PM-PLAN-002` **MUST@L** Mỗi task ≤1 ngày việc; task lớn hơn phải chia trước khi bắt đầu. → Kiểm: cột ước lượng P90 ≤ 1 ngày cho mọi task mở; review PLAN tại cổng.
 - [ ] `PM-PLAN-003` **MUST** Gate của task là lệnh chạy được trong repo, trả exit 0 khi đạt (test, lint, build, script kiểm, smoke). → Kiểm: `xt.py loop record --task T-NNN -- <gate>` tạo `.autopilot/evidence/T-NNN.json` với `exit_code: 0`; Gate dạng "đã review" không được chấp nhận.
 - [ ] `PM-PLAN-004` **MUST@L** Mỗi task trỏ về spec/yêu cầu (`F-NNN`/`S-NNN`/`RK-NNN`); không có task mồ côi. → Kiểm: `rg -n "T-[0-9]{3}" PLAN.md | rg -v "F-|S-|RK-|chore"` rỗng.
-- [ ] `PM-PLAN-005` **MUST** `PLAN.md` có mục "Điểm dừng bắt buộc" liệt kê thao tác cần người duyệt (xoá dữ liệu, migration phá vỡ, tiền thật, secret, dữ liệu người dùng thật, publish/deploy); mâu thuẫn spec không thuộc danh sách — phiên chính tự quyết (ADR-0008). → Kiểm: `rg -n "^## Điểm dừng bắt buộc" PLAN.md` và ≥4 dòng dưới mục.
+- [ ] `PM-PLAN-005` **MUST** PLAN liệt kê điểm dừng có người chịu trách nhiệm cho xoá dữ liệu, migration phá vỡ, tiền thật, secret và dữ liệu người dùng thật. Publish/deploy cần người thực hiện hoặc grant đúng hành động, đúng đích đã được người merge trên nhánh mặc định; production cần `grant: deploy` và chữ ký đúng ứng viên. Mâu thuẫn SPEC được phiên chính giải quyết theo ADR-0008. → Kiểm: đối chiếu mục Điểm dừng bắt buộc, grant ở nhánh mặc định, đích và runbook.
 - [ ] `PM-PLAN-006` **MUST** `docs/autopilot/PLAN.md` có mục "Ngân sách (4 con số)" theo [`LOOP-DESIGN-001`](../11-autonomous-loop/loop-design.md): số vòng tối đa, ngân sách token/tiền, timeout mỗi lệnh kiểm, ngày hết hạn. → Kiểm: `rg -n "^## Ngân sách" docs/autopilot/PLAN.md`; `xt.py loop init --plan docs/autopilot/PLAN.md --max-iterations N --hours H` dùng đúng số đó.
 - [ ] `PM-PLAN-007` **MUST@L** WIP giới hạn và ghi số: task "đang làm" ≤ 2 cho một người; PR mở toàn repo ≤ 3 (kể cả bot/draft); vượt thì không bắt đầu việc mới. → Kiểm: `gh pr list --state open --json number | jq length` ≤ 3; `PROGRESS.md` mục "Đang làm" ≤ 2 dòng.
 - [ ] `PM-PLAN-008` **MUST@L** Hạn thật và hạn mong muốn ghi riêng, mỗi hạn thật nêu hậu quả bên ngoài; trễ hạn thật xử lý bằng cắt phạm vi (xem `PM-PRIO-007`). → Kiểm: mục "Hạn" trong `PLAN.md` có hai bảng; hạn thật có cột "hậu quả".
@@ -57,6 +57,7 @@ updated: 2026-10-16
 - [ ] `PM-PLAN-016` **SHOULD** Mỗi task kết thúc bằng commit nhỏ + cập nhật `PROGRESS.md` trong cùng PR, để đứt phiên vẫn tiếp tục được. → Kiểm: PR có diff `PROGRESS.md`; hook SessionStart đọc được mục "Đang làm".
 - [ ] `PM-PLAN-017` **MAY** Dự báo xác suất kịp hạn bằng Monte Carlo từ throughput lịch sử (script đơn giản, không cần công cụ trả phí). → Kiểm: `docs/metrics/forecast.md` có P50/P85/P95 và ngày chạy.
 - [ ] `PM-PLAN-018` **MAY** Nhãn `route:` cho task (độ phức tạp × độ đóng của spec) để điều phối worker/agent phù hợp; chi tiết ở [`../11-autonomous-loop/orchestration-and-subagents.md`](../11-autonomous-loop/orchestration-and-subagents.md). → Kiểm: task có `route:` hợp lệ theo bảng của module đó.
+- [ ] `PM-PLAN-019` **SHOULD** Dự án làm cho khách (lời mời, hồ sơ yêu cầu) có `PROPOSAL.md` theo mẫu [`../templates/PROPOSAL.md`](../templates/PROPOSAL.md) trước G0: bảng yêu cầu → cách đáp ứng → ID kiểm, phạm vi và ngoài phạm vi, công nghệ từ `compose` ghép thử, tiến độ theo cổng G có điểm khách duyệt, ước lượng P50–P90; không thiết kế/code trước khi khách chấp nhận (ghi ngày, kênh). → Kiểm: tệp có đủ 8 mục của mẫu; mỗi yêu cầu của lời mời có một dòng trong bảng đối chiếu; commit đầu tiên có mã sau ngày chấp nhận ghi trong tệp. · Nguồn: ADR-0106
 
 ## Bẫy thường gặp
 

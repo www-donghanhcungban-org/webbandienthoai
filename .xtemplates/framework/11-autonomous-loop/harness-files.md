@@ -3,7 +3,7 @@ title: File harness: PLAN · PROGRESS · BLUEPRINT · evidence · state
 kind: module
 prefix: LOOP-HARNESS
 applies_to: [all]
-updated: 2026-11-20
+updated: 2026-11-27
 ---
 
 # File harness: PLAN · PROGRESS · BLUEPRINT · evidence · state
@@ -36,7 +36,7 @@ updated: 2026-11-20
 | `.autopilot/evidence/T-NNN.json` | `task, cmd, cmd_sha256, exit_code, started, finished, head, output_tail` (40 dòng; `zero_tests_red: true` khi Gate exit 0 mà `Ran 0 tests`) | `xt.py loop record` | Không (bằng chứng cục bộ); bằng chứng chia sẻ = link CI/PR | `loop_verdict` so `cmd_sha256` rồi dạng chuẩn của `cmd` với Gate (nháy có nghĩa, chỉ khoảng trắng ngoài nháy tự do) |
 | `xt.yaml` | Khoá `format · lint · typecheck · test · build · format_file` (dev-task chạy; `gate-fast` thêm `format_check · test_fast`, chọn bằng `commit_gate`) + khoá khai báo khác (`install`, `dev`, `e2e`, `format_check`, `coverage`, `migrate`, `init`, `smoke`, `audit`…) cho agent đọc | Người/agent ở G5 | Có | `dev-task.sh gate` đọc được (xem `LOOP-HARNESS-008`) |
 | `AGENTS.md` (+ `CLAUDE.md` chứa `@AGENTS.md`) | Luật agent, lệnh, cấu trúc, điểm dừng | Người | Có | Script so bản gốc trong `docs/agents/` ([`XC-DOCAI-007`](../18-cross-cutting/docs-for-ai-agents.md)) |
-| `.claude/settings.json` + `.claude/hooks/*.sh` | Quyền allow/ask/deny, 4 hook | Người; agent sửa được (ADR-0018 — `strict` thì `ask`), nêu lý do ở commit/PR, tắt/bỏ qua hook bị deny | Có | `bash -n`, test hook |
+| `.claude/settings.json` + `.claude/hooks/*.sh` | Quyền allow/ask/deny, hook, `env` (độ sâu subagent 1), `autoCompactWindow` | Người; agent sửa được (ADR-0018 — `strict` thì `ask`), nêu lý do ở commit/PR, tắt/bỏ qua hook bị deny | Có | `bash -n`, test hook |
 | `docs/adr/`, `docs/SPEC-*.md`, `THREAT-MODEL.md` | Quyết định, đặc tả, mối đe doạ | Agent soạn, người duyệt | Có | Link từ PR `feat:` |
 | `TRAPS.md` (tuỳ chọn) | Bẫy đã mắc thật: triệu chứng → cách rà → chốt chặn → ngày/PR | Agent sau mỗi lỗi lặp | Có | Mỗi `fix:` lặp lại phải trỏ TRAPS |
 
@@ -45,12 +45,31 @@ updated: 2026-11-20
 Hook là lớp chặn sai lầm bằng phân tích tĩnh, không phải ranh giới cách ly (D-015). Lớp đỡ cho các chỗ dưới đây là sandbox
 OS/devcontainer có egress allowlist (`LOOP-HARNESS-022`) và việc phiên chính chạy lại Gate (`loop record`):
 
+- **Lệnh chèn trong skill** (`` !`<lệnh>` `` hay khối ` ```! `, chạy lúc skill nạp — gồm skill người dùng, plugin, dựng
+  sẵn như `/security-review`, skill của dự án đích): PreToolUse **không** chạy cho chúng; `allow: Bash` trần nên chỉ
+  `deny` của settings đỡ. Sự kiện `PreSkillShellCommand` (matcher `Bash|PowerShell`, `onFailure: block`) chặn được
+  bằng chính `pre-bash-guard.sh` (`tests/test_hook_skill_shell.py`) và **đã đăng ký** ở settings của khung (T-5081):
+  cần Claude Code **≥ 2.1.332** (bản cũ hơn chạy lệnh chèn mà không gọi hook, tệp settings có tên sự kiện này mở hộp
+  thoại lúc khởi động (changelog 2.1.332); docs ghi tên lạ chỉ bị bỏ qua kèm cảnh báo, phần còn lại của tệp vẫn hiệu
+  lực). Cùng lệnh, `timeout` với guard của PreToolUse `Bash`, và `xt.yaml` `claude_min_version` ≥ 2.1.332
+  (`LOOP-HARNESS-026`; test ghim cả hai). Payload thật của sự kiện chưa đối chiếu (test dùng `tool_input.command`).
+  Docs hooks §PreSkillShellCommand, settings §Fix a broken settings file, đọc 2026-11-27.
 - **Hàng rào qua lịch sử git** (AUD-SEC-988): không bị chặn như ghi hàng rào — (a) lệnh dời HEAD cả cây (`checkout
   <rev>`, `switch`, `reset [--hard|--soft] <rev>`, `symbolic-ref HEAD`, `pull`, `merge`) rồi khôi phục từ HEAD mới,
-  `git apply`/`am`/`cherry-pick`/`revert -n`, `stash apply` (cả `stash store <commit>`), `git archive <rev> | tar -x`,
-  `rm -rf .github` (cha của `.github/hooks`): lớp đỡ là diff PR (tệp cổng, không làn nhanh) và review; (b) hạ cấp chỉ ở
-  cây làm việc, không để lại diff PR — `reset <rev> && checkout -- f && reset ORIG_HEAD`, `update-index --index-info`
-  rồi `checkout -- f`: **chưa có lớp đỡ** ngoài sandbox OS (`LOOP-HARNESS-022`).
+  `git apply`/`am`/`cherry-pick`/`revert -n`, `stash apply` (cả `stash store <commit>`), `git archive <rev> | tar -x`
+  không pathspec, `rm -rf .github` (cha của `.github/hooks`): lớp đỡ là diff PR (tệp cổng, không làn nhanh) và
+  review; (b) hạ cấp chỉ ở cây làm việc, không để lại diff PR — `reset <rev> && checkout -- f && reset ORIG_HEAD`,
+  `update-index --index-info` rồi `checkout -- f`: **chưa có lớp đỡ** ngoài sandbox OS (`LOOP-HARNESS-022`).
+- **Giải nén có nêu thành viên** (AUD-SEC-990/992): thành viên/mẫu trên dòng lệnh (`tar`/`bsdtar`/`unzip`/`7z`/`cpio
+  -i`/`pax -r`/`ar x`/`jar x`; cả `--strip-components`, `--no-anchored`, `7z -r`, `--include=`, `--add-file=`, glob,
+  thư mục cha, `pax -s`, `echo … | xargs tar`, `-T -` với `<<<`/heredoc không mở rộng) ra quyết định như `cp x <thư
+  mục/thành viên>` (hàng rào, bằng chứng, hook git, bí mật, cổng). Tên so không phân hoa thường; hàng rào khớp ở mọi
+  thư mục con (`-C /tmp/x .claude/settings.json` bị chặn); mẫu có chữ (`.*`, `.cl*`, `../.claude/*`) vẫn chặn. `git
+  archive <rev> <pathspec phủ hàng rào> | …` giải vào gốc hay thư mục không biết (cả trong `( … )`, `{ …; }`, `sh -c`,
+  `eval`, `-C "$D"`) bị chặn. **Cho chạy**: không nêu thành viên hay "cả gói" (`tar -xf a.tar`, `.`, `'*'`, `../*`,
+  `-T list`, `"$M"`, `printf … | tar -T -`, `git archive <rev> [.] | tar -x`) như `cp -r src/. .` — guard không đọc
+  archive; lớp đỡ như (a). Còn lọt (AUD-SEC-993): heredoc khi `-T` nằm trong cụm cờ (`tar -xT - …`), vế sau ống là hàm
+  shell, `git archive -o /dev/stdout`.
 
 - **Cơ chế kiểm không dùng được** (ADR-0054): CLI/Gate chặn mã 126 khi guard lỗi nạp hoặc fallback hỏng;
   không dùng module nạp dở; `apply_policy` hỏng không cho raw `ask` thành allow. Runtime fallback khỏe giữ ADR-0002. State thiếu `fcntl` hoặc FS không hỗ trợ
@@ -166,7 +185,7 @@ OS/devcontainer có egress allowlist (`LOOP-HARNESS-022`) và việc phiên chí
   trong cùng lệnh (ghi rồi áp tệp nêu tên do ADR-0066 chặn), header diff trỏ symlink/liên kết tên trung tính; tool MCP ghi
   file ngoài hai tool trên (server filesystem…); đổi tên file đã ký sang `-v<bản khác>.md` bằng Bash bị chặn (cả `mv`
   đi), nhưng nội dung khác ngoài tiêu đề/`subject:` của file đã ký không bị xét — lớp sau là review PR.
-- **Dấu review đăng tay** (AUD-SEC-069/156/157): guard chặn lệnh `gh` đăng chữ khi dấu `xt-review v1` ở argv, ở bất
+- **Dấu review đăng tay** (AUD-SEC-069/156/157): guard chặn lệnh `gh` đăng chữ khi dấu `xt-review v1`/`v2` ở argv, ở bất
   kỳ đâu trong chuỗi lệnh (heredoc, `printf`), hay trong nguồn thân của chính lệnh đó (`-F f`, `--body-file`, `-F k=@f`,
   `--input`, `< f`, file đọc trong `$(…)`/backtick, `cat f |`, `$(cat)` đọc stdin; cả chuỗi JSON, cả khoá) — nguồn có mà
   không đọc được (glob, fd của shell `/dev/fd/N`, không phải file thường, > 256 KiB, quá 8 nguồn, lỗi đọc, JSON lồng quá
@@ -436,10 +455,13 @@ YAML phẳng `khoá: lệnh`; `""` = không có, thiếu khoá = tự dò từ m
 | `e2e_affected` · `audit` · `migrate` · `init` · `smoke` · `install` · `dev`… | Agent đọc và chạy trực tiếp | Khai báo; `dev-task.sh` không chạy. `e2e_affected` = chỉ spec của lát đang làm (Gate mỗi task), suite đầy đủ `e2e` khi push `main`/trước phát hành (`QA-E2E-023`) |
 | `attack` · `perf` | `release-check` (pha harden, ADR-0042) | Tấn công thử (DAST như ZAP baseline/API scan, fuzz API như Schemathesis, kịch bản khai thác) trên bản chạy cục bộ/staging · kiểm tải có ngưỡng (vd k6 `thresholds`) — đỏ khi có lỗ/vượt ngân sách; chưa khai ở M/L → người ký lý do |
 | `migration_check` · `rollback` · `acceptance` | `release-check` (cổng production, ADR-0062 §6) | Migration tiến + lùi trên bản sao dữ liệu/staging · diễn tập quay về bản trước (tag/artifact cũ + migration lùi) · kiểm thử nghiệm thu tự động theo tiêu chí chấp nhận — đỏ = NO-GO, chặn `prod_switch`; chưa khai ở M/L → người ký lý do |
+| `acceptance_paths` · `acceptance_report` | `acceptance lock/check/amend`, `loop record`, `release-check`, `merge-check` | Đường dẫn file/thư mục nghiệm thu cách nhau bằng dấu cách. Mỗi file cần testcase đã chạy trong JUnit. Khi đã khoá, bỏ cấu hình vẫn kiểm theo sổ Git `docs/autopilot/ACCEPTANCE.json`. Thay đổi cần quyết định D-NNN và reviewer độc lập. |
 | `preview` | `xt.py stage submit` (ghi, không chạy) | Cách chạy thử bản trình người duyệt giai đoạn (ADR-0058) — chỉ ghi vào sổ và in ở `stage status` |
 | `preview_smoke` | `xt.py stage submit` (chạy qua guard) | Gate bản trình (D-247): exit ≠ 0, để lại thay đổi trong cây hay HEAD đổi trong lúc chạy → không trình; trống → sổ ghi "không có smoke" |
 | `stage_approval` | `xt.py stage approve` · `loop next-step` · guard — đọc ở **cây và bản đã commit ở nhánh chính** | `agent` = agent tự nghiệm thu giai đoạn (ADR-0069): duyệt bản trình còn nguyên, `next-step` trả `stage-approve`; vắng/`human` = chỉ người, ngoài phiên agent (ADR-0058). `init --adopt` luôn chỉ người |
-| `release_signoff` | `xt.py release-sign` · `release-check` · guard — đọc ở **cây và bản đã commit ở nhánh chính** | `agent` = agent ký §5 GO-NO-GO (ADR-0074): chỉ khi `release-check` (blueprint/sổ ở đường mặc định) không FAIL BLOCKER, việc người còn lại chỉ là chữ ký, `BLUEPRINT.md` `scale: S`, không còn `loop defer` ở sổ máy của dự án tại mọi worktree của repo (không worktree nào có `.autopilot/state.json` — clone riêng, chưa `loop init` — hay sổ hỏng → không ký, AUD-HAR-340), dòng `subject:` khớp; ô tên ghi `agent`, `promotion.by` liệt kê người ký; guard chỉ cho một lệnh đơn chữ rõ, ghi dòng ký bằng tay vẫn chặn (`GO_SIGN`). Vắng/`human` = người ký |
+| `release_signoff` | `xt.py release-sign` · `release-check` · guard — đọc ở **cây và bản đã commit ở nhánh chính** | `agent` = agent ký §5 GO-NO-GO (ADR-0074): chỉ khi `release-check` (blueprint/sổ ở đường mặc định) không FAIL BLOCKER, việc người còn lại chỉ là chữ ký, quy mô blueprint không vượt `release_signoff_scale`, không còn `loop defer` ở sổ máy của dự án tại mọi worktree của repo (không worktree nào có `.autopilot/state.json` — clone riêng, chưa `loop init` — hay sổ hỏng → không ký, AUD-HAR-340), dòng `subject:` khớp; ô tên ghi `agent`, `promotion.by` liệt kê người ký; guard chỉ cho một lệnh đơn chữ rõ, ghi dòng ký bằng tay vẫn chặn (`GO_SIGN`). Vắng/`human` = người ký |
+| `stage_approval_max` | `stage approve` | Trần 1 (mặc định), 2 hoặc 3. Bản trình và HEAD chạy kiểm phải thuộc nhánh mặc định hiện tại của remote. Mức 2 cần `acceptance_lock` và `deploy` PASS, mức 3 thêm `perf` PASS. Một hàng FAIL chặn duyệt. |
+| `release_signoff_scale` | `release-sign` | Trần S (mặc định), M hoặc L. Ở M/L, ứng viên phải đã merge, hàng `acceptance_lock`, `deploy` và năm cổng vận hành phải PASS. Ở L cần số lỗi lọt đo được bằng 0 trong 14 ngày. Dòng 20 trống mới được ghi mô phỏng, chữ ký §5 giữ tên agent và vân tay của bằng chứng. |
 | `claude_min_version` · `ai_attribution` | `doctor` · guard | Cảnh báo Claude Code thấp hơn (`LOOP-HARNESS-026`) · `forbid` chặn commit/PR ghi tên model hay URL phiên AI (`LOOP-HARNESS-027`) |
 | `harness_permissions` | `install.py` | `own` = dự án giữ mô hình quyền riêng: không thêm `allow: Bash`/`deny` của khung, lệnh hook của khung theo dạng dự án đang dùng — có lệnh khung dạng `${CLAUDE_PROJECT_DIR}/.claude/hooks/…` thì giữ tuyệt đối, không có thì tương đối `bash .claude/hooks/x.sh` (giao ước dhcb — chủ repo 2026-10-22; ADR-0073, D-383); guard vẫn chạy trong hook. Vắng = gộp quyền theo ADR-0018 |
 

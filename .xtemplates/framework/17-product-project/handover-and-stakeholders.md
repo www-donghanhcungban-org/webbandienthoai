@@ -3,7 +3,7 @@ title: Bàn giao & các bên: tài liệu bàn giao, đào tạo, hỗ trợ, k�
 kind: module
 prefix: PM-HANDOVER
 applies_to: [all]
-updated: 2026-10-14
+updated: 2026-11-21
 ---
 
 # Bàn giao & các bên: tài liệu bàn giao, đào tạo, hỗ trợ, kết thúc dự án
@@ -40,7 +40,7 @@ updated: 2026-10-14
 - [ ] `PM-HANDOVER-003` **MUST@L** Runbook được **người không xây** chạy từ đầu (deploy, rollback, khôi phục backup, xử lý cảnh báo mẫu) và ghi log chỗ vấp; chỗ vấp sửa xong mới ký bàn giao. → Kiểm: `docs/handover/runbook-test-<ngày>.md` ghi tên người chạy, từng bước PASS/FAIL, commit sửa runbook sau đó.
 - [ ] `PM-HANDOVER-004` **MUST** Tài khoản/secret chuyển giao bằng cơ chế nền tảng (chuyển ownership tổ chức, kho secret dùng chung, mời thành viên) — không gửi qua chat/email; mọi secret được xoay sau bàn giao. → Kiểm: `docs/handover/accounts.md` liệt kê dịch vụ · chủ mới · ngày chuyển · ngày xoay; `gitleaks detect` sạch; không có secret trong lịch sử chat đính kèm.
 - [ ] `PM-HANDOVER-005` **MUST** Quyền truy cập của người rời dự án bị thu hồi trong ngày rời (repo, cloud, CSDL, kho secret, dashboard, store, domain) và có danh sách kiểm. → Kiểm: `docs/handover/offboarding-<tên>.md` tick đủ dịch vụ với ngày; `gh api orgs/<org>/members` không còn tên.
-- [ ] `PM-HANDOVER-006` **MUST@L** Nghiệm thu dùng GO/NO-GO: mỗi tiêu chí chấp nhận có PASS/FAIL/N/A + bằng chứng (file:dòng, link CI, ảnh); người ký cuối ghi tên/ngày. → Kiểm: `docs/GO-NO-GO-<phiên bản>.md` không có BLOCKER FAIL; chữ ký tồn tại.
+- [ ] `PM-HANDOVER-006` **MUST@L** Nghiệm thu dùng GO/NO-GO, mỗi tiêu chí có PASS/FAIL/N/A và bằng chứng. Người ký tên/ngày, hoặc agent ký ứng viên trong trần `release_signoff_scale` khi `release_signoff: agent` được cấp trên nhánh mặc định và G7 cho phép. Bản ghi dùng thử mô phỏng giữ nhãn AI và digest. → Kiểm: chạy `xt.py release-check --json`, đối chiếu promotion, subject, chữ ký §5 và các mục còn chờ người.
 - [ ] `PM-HANDOVER-007` **MUST@L** Mức hỗ trợ ghi thành số: kênh, giờ phục vụ, thời gian phản hồi/khắc phục theo SEV, người trực, cách leo thang. → Kiểm: `RUNBOOK.md` mục "Hỗ trợ & liên hệ" đủ cột; cảnh báo thử gửi tới đúng kênh (bằng chứng ở G8).
 - [ ] `PM-HANDOVER-008` **MUST@L** Bus factor ≥ 2 cho mỗi thành phần sống còn (code, hạ tầng, dữ liệu, tài khoản gốc) trước G7. → Kiểm: bảng "Thành phần → người biết" ≥2 tên mỗi dòng; tài khoản gốc có ≥2 người có quyền khôi phục (không dùng chung mật khẩu).
 - [ ] `PM-HANDOVER-009` **MUST@M** Danh sách phụ thuộc có hạn (domain, chứng chỉ, license, gói SaaS, khoá API, thẻ thanh toán) kèm ngày hết hạn, chủ gia hạn, nhắc trước hạn. → Kiểm: `docs/handover/renewals.md`; cảnh báo lịch/CI trước hạn ≥ 30 ngày; chứng chỉ TLS tự động gia hạn có bằng chứng.
